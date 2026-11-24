@@ -12,7 +12,12 @@ import "@copilotkit/react-core/v2/styles.css";
 import { z } from "zod";
 import { useMemo, useState } from "react";
 import { ExternalLink } from "lucide-react";
-import { stateName, type Match, type Quote } from "@/lib/domain";
+import {
+  needsClarification,
+  stateName,
+  type Match,
+  type Quote,
+} from "@/lib/domain";
 import { Button } from "./ui/button";
 type Props = {
   q: Quote;
@@ -92,7 +97,7 @@ function Agent({ q, matches, confirm, open }: Props) {
     {
       name: "review_part",
       description:
-        "Ask the owner to confirm a source-backed candidate. Use its exact matchId.",
+        "Ask the owner to confirm the one source-backed candidate identified by the latest reply. Use that candidate's exact matchId.",
       parameters: z.object({ matchId: z.string() }),
       render: ({ args, respond, status }) => {
         const m = matches.find((v) => v.id === args.matchId);
@@ -108,7 +113,7 @@ function Agent({ q, matches, confirm, open }: Props) {
             {respond && (
               <div className="actions">
                 <Button
-                  disabled={!m}
+                  disabled={!m || needsClarification(q, matches)}
                   onClick={async () => {
                     if (m && (await confirm(m.id)))
                       await respond({ confirmed: m.part });
@@ -129,31 +134,36 @@ function Agent({ q, matches, confirm, open }: Props) {
         );
       },
     },
-    [matches, confirm],
+    [matches, confirm, q],
   );
-  useConfigureSuggestions({
-    suggestions: [
-      ...(q.replies.length && !q.confirmed
-        ? [
-            {
-              title: "Review the customer’s choice",
-              message:
-                "Use review_part to show the owner a confirmation for the exact candidate supported by the customer’s latest reply.",
-            },
-          ]
-        : []),
-      {
-        title: "Compare the matches",
-        message: "Compare the candidate parts using their original sources.",
-      },
-      {
-        title: "What is missing?",
-        message:
-          "What information is still needed before this quote can be approved?",
-      },
-    ],
-    available: "always",
-  });
+  const replyNamesOnePart =
+    q.replies.length > 0 && !q.confirmed && !needsClarification(q, matches);
+  useConfigureSuggestions(
+    {
+      suggestions: [
+        ...(replyNamesOnePart
+          ? [
+              {
+                title: "Review the customer’s choice",
+                message:
+                  "Use review_part to show the owner a confirmation for the exact candidate supported by the customer’s latest reply.",
+              },
+            ]
+          : []),
+        {
+          title: "Compare the matches",
+          message: "Compare the candidate parts using their original sources.",
+        },
+        {
+          title: "What is missing?",
+          message:
+            "What information is still needed before this quote can be approved?",
+        },
+      ],
+      available: "always",
+    },
+    [replyNamesOnePart],
+  );
   return (
     <div className="chat-surface">
       <CopilotChat

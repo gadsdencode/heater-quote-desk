@@ -193,14 +193,35 @@ export function matchesFor(
   if (exact.length) return exact;
   return historyMatches.length ? historyMatches : fallback;
 }
+function partsIdentifiedBy(text: string, matches: Match[]) {
+  const lower = text.toLowerCase();
+  const named = matches
+    .filter((m) => lower.includes(m.part.toLowerCase()))
+    .map((m) => m.part);
+  const byLength = new Map<string, string[]>();
+  for (const m of matches) {
+    const length = m.specs.match(/(\d+(?:\.\d+)?) in long/i)?.[1];
+    if (!length) continue;
+    byLength.set(length, [...(byLength.get(length) ?? []), m.part]);
+  }
+  const mentioned = [
+    ...lower.matchAll(/\b(\d+(?:\.\d+)?)\s*-?\s*(?:inch(?:es)?|in\s+long)\b/gi),
+  ].flatMap((hit) => byLength.get(hit[1]) ?? []);
+  return [...new Set([...named, ...mentioned])];
+}
 export function needsClarification(q: Quote, matches: Match[]) {
-  if (q.replies.length || new Set(matches.map((m) => m.part)).size < 2)
-    return false;
-  return !matches.some((m) =>
-    [q.notes, q.evidence]
-      .join(" ")
-      .toLowerCase()
-      .includes(m.part.toLowerCase()),
+  const parts = [...new Set(matches.map((m) => m.part))];
+  if (parts.length < 2) return false;
+  const intake = [q.notes, q.evidence].join(" ").toLowerCase();
+  if (parts.some((part) => intake.includes(part.toLowerCase()))) return false;
+  // A reply counts only when it names one part or one candidate length.
+  // "Yes, 240 V" matches both heaters, so the quote stays pending.
+  if (!q.replies.length) return true;
+  return (
+    partsIdentifiedBy(
+      q.replies.map((reply) => reply.text).join("\n"),
+      matches,
+    ).length !== 1
   );
 }
 export function clarificationText(q: Quote, matches: Match[]) {

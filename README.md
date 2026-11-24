@@ -4,7 +4,7 @@ A local quoting workbench for the owner of Heaters & Controls Company. The first
 
 ## Start in Cursor
 
-Open this directory as the project. Use Node.js 22.15+ or Node 24 LTS and npm.
+Open this directory as the project. The app runs on Node.js 22.14.0. `npm run dev`, `npm run build`, `npm test`, and `npm run typecheck` select that install even when another Node is first on PATH.
 
 ~~~powershell
 npm ci

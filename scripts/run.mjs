@@ -1,18 +1,50 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { dirname, delimiter } from "node:path";
+import { existsSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
 
-// npm can place an ancestor project’s older Node binary ahead of the active runtime.
-const node = process.env.npm_node_execpath || process.execPath;
+// This app always runs on Node.js 22.14.0, which provides node:sqlite.
+const required = "v22.14.0";
 const require = createRequire(import.meta.url);
 const [tool, ...args] = process.argv.slice(2);
-const cli = { next: "next/dist/bin/next", playwright: "@playwright/test/cli" }[
-  tool
-];
+const cli = {
+  next: "next/dist/bin/next",
+  playwright: "@playwright/test/cli",
+  tsc: "typescript/bin/tsc",
+}[tool];
 if (!cli) throw new Error("Unknown project command: " + tool);
+
+function versionOf(node) {
+  if (!node || !existsSync(node)) return "";
+  const result = spawnSync(node, ["-p", "process.version"], {
+    encoding: "utf8",
+  });
+  return result.status === 0 ? (result.stdout || "").trim() : "";
+}
+const node = [
+  process.env.npm_node_execpath,
+  process.execPath,
+  join(process.env.ProgramFiles || "C:\\Program Files", "nodejs", "node.exe"),
+  join(process.env.NVM_HOME || "", "v22.14.0", "node.exe"),
+  join(process.env.APPDATA || "", "nvm", "v22.14.0", "node.exe"),
+].find((candidate) => versionOf(candidate) === required);
+if (!node) {
+  console.error(
+    "Quote Desk requires Node.js " +
+      required +
+      ". Install that version, then run this command again.",
+  );
+  process.exit(1);
+}
+if (versionOf(process.execPath) !== required)
+  console.error("Using Node.js " + required + " (" + node + ").");
 const child = spawn(node, [require.resolve(cli), ...args], {
   stdio: "inherit",
-  env: { ...process.env, PATH: dirname(node) + delimiter + process.env.PATH },
+  env: {
+    ...process.env,
+    PATH: dirname(node) + delimiter + (process.env.PATH || ""),
+    npm_node_execpath: node,
+  },
 });
 child.on("error", (error) => {
   console.error(error.message);
