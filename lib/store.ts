@@ -15,6 +15,16 @@ import {
   type RecordItem,
   type Attachment,
 } from "./domain";
+import {
+  applyDraftPatch,
+  buildOwnerQuoteFromDraft,
+  createEmptyCustomerDraft,
+  MAX_CUSTOMER_ATTACHMENTS,
+  validateDraftForSubmission,
+  type CustomerAttachment,
+  type CustomerDraft,
+  type CustomerDraftPatch,
+} from "./customer-rfq";
 
 export class Problem extends Error {
   constructor(
@@ -254,6 +264,48 @@ async function pgReady(): Promise<NeonQueryFunction<false, false>> {
         CREATE INDEX IF NOT EXISTS idx_chat_runs_thread_seq
         ON chat_runs (thread_id, seq)
       `;
+      await sql`
+        CREATE TABLE IF NOT EXISTS customer_sessions (
+          session_id TEXT PRIMARY KEY,
+          token_hash TEXT UNIQUE NOT NULL,
+          active_draft_id TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+      `;
+      await sql`
+        CREATE TABLE IF NOT EXISTS customer_drafts (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES customer_sessions(session_id) ON DELETE CASCADE,
+          rev INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'draft',
+          body TEXT NOT NULL,
+          submitted_quote_id TEXT UNIQUE,
+          submitted_reference TEXT,
+          submitted_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS idx_customer_drafts_session
+        ON customer_drafts (session_id)
+      `;
+      await sql`
+        CREATE TABLE IF NOT EXISTS customer_files (
+          file_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          draft_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          mime TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          created_at TEXT NOT NULL
+        )
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS idx_customer_files_session_draft
+        ON customer_files (session_id, draft_id)
+      `;
       const inserted = await sql`
         INSERT INTO meta (key) VALUES ('seed')
         ON CONFLICT (key) DO NOTHING
@@ -320,6 +372,11 @@ async function sqliteDb(): Promise<DatabaseSync> {
       "CREATE TABLE IF NOT EXISTS chat_threads (thread_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, agent_id TEXT NOT NULL DEFAULT 'default', messages_json TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
       "CREATE TABLE IF NOT EXISTS chat_runs (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, parent_run_id TEXT, agent_id TEXT NOT NULL DEFAULT 'default', status TEXT NOT NULL, events_json TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (thread_id, run_id));",
       "CREATE INDEX IF NOT EXISTS idx_chat_runs_thread_seq ON chat_runs (thread_id, seq);",
+      "CREATE TABLE IF NOT EXISTS customer_sessions (session_id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, active_draft_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+      "CREATE TABLE IF NOT EXISTS customer_drafts (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'draft', body TEXT NOT NULL, submitted_quote_id TEXT UNIQUE, submitted_reference TEXT, submitted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+      "CREATE INDEX IF NOT EXISTS idx_customer_drafts_session ON customer_drafts (session_id);",
+      "CREATE TABLE IF NOT EXISTS customer_files (file_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, draft_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size_bytes INTEGER NOT NULL, created_at TEXT NOT NULL);",
+      "CREATE INDEX IF NOT EXISTS idx_customer_files_session_draft ON customer_files (session_id, draft_id);",
     ].join(" "),
   );
   sqliteConnection = d;
@@ -1101,3 +1158,935 @@ export async function commitChatRun(
     throw asStorageProblem(e);
   }
 }
+
+// ---------- Customer RFQ sessions, drafts, files & idempotent submission ----------
+
+export type StoredCustomerSession = {
+  sessionId: string;
+  activeDraftId: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+const submitLockGlobals = globalThis as typeof globalThis & {
+  customerDraftSubmitLocks?: Map<string, Promise<SubmitCustomerDraftResult>>;
+};
+const activeSubmitPromises = (submitLockGlobals.customerDraftSubmitLocks ??=
+  new Map());
+
+export async function getCustomerSessionByTokenHash(
+  tokenHash: string,
+): Promise<StoredCustomerSession | null> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT session_id, active_draft_id, created_at, updated_at
+        FROM customer_sessions
+        WHERE token_hash = ${tokenHash}
+        LIMIT 1
+      `;
+      if (!rows.length) return null;
+      return {
+        sessionId: String(rows[0].session_id),
+        activeDraftId: String(rows[0].active_draft_id),
+        createdAt: String(rows[0].created_at),
+        updatedAt: String(rows[0].updated_at),
+      };
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  try {
+    const d = await sqliteDb();
+    const row = d
+      .prepare(
+        "SELECT session_id, active_draft_id, created_at, updated_at FROM customer_sessions WHERE token_hash=? LIMIT 1",
+      )
+      .get(tokenHash);
+    if (!row) return null;
+    return {
+      sessionId: String(row.session_id),
+      activeDraftId: String(row.active_draft_id),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function createCustomerSession(tokenHash: string): Promise<{
+  session: StoredCustomerSession;
+  draft: CustomerDraft;
+}> {
+  const sessionId = randomUUID();
+  const draftId = randomUUID();
+  const draft = createEmptyCustomerDraft(draftId);
+  const now = draft.createdAt;
+
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      await sql`
+        INSERT INTO customer_sessions (session_id, token_hash, active_draft_id, created_at, updated_at)
+        VALUES (${sessionId}, ${tokenHash}, ${draftId}, ${now}, ${now})
+      `;
+      await sql`
+        INSERT INTO customer_drafts (id, session_id, rev, status, body, created_at, updated_at)
+        VALUES (${draftId}, ${sessionId}, 0, 'draft', ${JSON.stringify(draft)}, ${now}, ${now})
+      `;
+      return {
+        session: {
+          sessionId,
+          activeDraftId: draftId,
+          createdAt: now,
+          updatedAt: now,
+        },
+        draft,
+      };
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  try {
+    const d = await sqliteDb();
+    d.exec("BEGIN IMMEDIATE");
+    try {
+      d.prepare(
+        "INSERT INTO customer_sessions (session_id, token_hash, active_draft_id, created_at, updated_at) VALUES (?,?,?,?,?)",
+      ).run(sessionId, tokenHash, draftId, now, now);
+      d.prepare(
+        "INSERT INTO customer_drafts (id, session_id, rev, status, body, created_at, updated_at) VALUES (?,?,0,'draft',?,?,?)",
+      ).run(draftId, sessionId, JSON.stringify(draft), now, now);
+      d.exec("COMMIT");
+    } catch (e) {
+      d.exec("ROLLBACK");
+      throw e;
+    }
+    return {
+      session: {
+        sessionId,
+        activeDraftId: draftId,
+        createdAt: now,
+        updatedAt: now,
+      },
+      draft,
+    };
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function startNewCustomerDraft(
+  sessionId: string,
+): Promise<CustomerDraft> {
+  const draftId = randomUUID();
+  const draft = createEmptyCustomerDraft(draftId);
+  const now = draft.createdAt;
+
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      await sql`
+        INSERT INTO customer_drafts (id, session_id, rev, status, body, created_at, updated_at)
+        VALUES (${draftId}, ${sessionId}, 0, 'draft', ${JSON.stringify(draft)}, ${now}, ${now})
+      `;
+      await sql`
+        UPDATE customer_sessions
+        SET active_draft_id = ${draftId}, updated_at = ${now}
+        WHERE session_id = ${sessionId}
+      `;
+      return draft;
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  try {
+    const d = await sqliteDb();
+    d.exec("BEGIN IMMEDIATE");
+    try {
+      d.prepare(
+        "INSERT INTO customer_drafts (id, session_id, rev, status, body, created_at, updated_at) VALUES (?,?,0,'draft',?,?,?)",
+      ).run(draftId, sessionId, JSON.stringify(draft), now, now);
+      d.prepare(
+        "UPDATE customer_sessions SET active_draft_id=?, updated_at=? WHERE session_id=?",
+      ).run(draftId, now, sessionId);
+      d.exec("COMMIT");
+    } catch (e) {
+      d.exec("ROLLBACK");
+      throw e;
+    }
+    return draft;
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function getCustomerDraft(
+  draftId: string,
+  sessionId: string,
+): Promise<CustomerDraft | null> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT body FROM customer_drafts
+        WHERE id = ${draftId} AND session_id = ${sessionId}
+        LIMIT 1
+      `;
+      if (!rows.length) return null;
+      return JSON.parse(String(rows[0].body)) as CustomerDraft;
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  try {
+    const d = await sqliteDb();
+    const row = d
+      .prepare(
+        "SELECT body FROM customer_drafts WHERE id=? AND session_id=? LIMIT 1",
+      )
+      .get(draftId, sessionId);
+    if (!row) return null;
+    return JSON.parse(String(row.body)) as CustomerDraft;
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function customerDraftExists(draftId: string): Promise<boolean> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT 1 AS ok FROM customer_drafts WHERE id = ${draftId} LIMIT 1
+      `;
+      return rows.length > 0;
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  const d = await sqliteDb();
+  return Boolean(
+    d.prepare("SELECT 1 FROM customer_drafts WHERE id=? LIMIT 1").get(draftId),
+  );
+}
+
+export async function customerOwnsDraft(
+  draftId: string,
+  sessionId: string,
+): Promise<boolean> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT 1 AS ok FROM customer_drafts
+        WHERE id = ${draftId} AND session_id = ${sessionId}
+        LIMIT 1
+      `;
+      return rows.length > 0;
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  const d = await sqliteDb();
+  return Boolean(
+    d
+      .prepare(
+        "SELECT 1 FROM customer_drafts WHERE id=? AND session_id=? LIMIT 1",
+      )
+      .get(draftId, sessionId),
+  );
+}
+
+export async function patchCustomerDraft(
+  draftId: string,
+  sessionId: string,
+  patch: CustomerDraftPatch,
+): Promise<CustomerDraft> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const rows = await sql`
+          SELECT body, rev, status FROM customer_drafts
+          WHERE id = ${draftId} AND session_id = ${sessionId}
+          LIMIT 1
+        `;
+        if (!rows.length) throw new Problem("Request draft not found.", 404);
+        if (String(rows[0].status) !== "draft") {
+          throw new Problem(
+            "This quote request has already been submitted.",
+            409,
+          );
+        }
+        const current = JSON.parse(String(rows[0].body)) as CustomerDraft;
+        const prevRev = Number(rows[0].rev ?? current.rev ?? 0);
+        const merged = applyDraftPatch(current, patch);
+        const next: CustomerDraft = { ...merged, rev: prevRev + 1 };
+        const updated = await sql`
+          UPDATE customer_drafts
+          SET body = ${JSON.stringify(next)}, rev = ${next.rev}, updated_at = ${next.updatedAt}
+          WHERE id = ${draftId} AND session_id = ${sessionId} AND rev = ${prevRev} AND status = 'draft'
+          RETURNING id
+        `;
+        if (updated.length === 1) return next;
+      }
+      throw new Problem(
+        "Your draft was updated at the same time in another window. Please retry.",
+        409,
+      );
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  try {
+    const d = await sqliteDb();
+    d.exec("BEGIN IMMEDIATE");
+    try {
+      const row = d
+        .prepare(
+          "SELECT body, rev, status FROM customer_drafts WHERE id=? AND session_id=? LIMIT 1",
+        )
+        .get(draftId, sessionId);
+      if (!row) throw new Problem("Request draft not found.", 404);
+      if (String(row.status) !== "draft") {
+        throw new Problem(
+          "This quote request has already been submitted.",
+          409,
+        );
+      }
+      const current = JSON.parse(String(row.body)) as CustomerDraft;
+      const prevRev = Number(row.rev ?? current.rev ?? 0);
+      const merged = applyDraftPatch(current, patch);
+      const next: CustomerDraft = { ...merged, rev: prevRev + 1 };
+      d.prepare(
+        "UPDATE customer_drafts SET body=?, rev=?, updated_at=? WHERE id=? AND session_id=?",
+      ).run(JSON.stringify(next), next.rev, next.updatedAt, draftId, sessionId);
+      d.exec("COMMIT");
+      return next;
+    } catch (e) {
+      d.exec("ROLLBACK");
+      throw e;
+    }
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function addCustomerDraftFile(input: {
+  sessionId: string;
+  draftId: string;
+  name: string;
+  mime: string;
+  bytes: Uint8Array;
+}): Promise<{ attachment: CustomerAttachment; draft: CustomerDraft }> {
+  const draft = await getCustomerDraft(input.draftId, input.sessionId);
+  if (!draft) throw new Problem("Request draft not found.", 404);
+  if (draft.status !== "draft") {
+    throw new Problem(
+      "This quote request has already been submitted and cannot accept new files.",
+      409,
+    );
+  }
+  if (draft.attachments.length >= MAX_CUSTOMER_ATTACHMENTS) {
+    throw new Problem(
+      `You can attach up to ${MAX_CUSTOMER_ATTACHMENTS} files per request.`,
+      400,
+    );
+  }
+
+  const fileId = randomUUID();
+  const now = new Date().toISOString();
+  const attachment: CustomerAttachment = {
+    id: fileId,
+    name: input.name,
+    mime: input.mime,
+    url: "/api/public/rfq/files/" + fileId,
+    sizeBytes: input.bytes.byteLength,
+    ocrStatus: "none",
+  };
+
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const b64 = Buffer.from(input.bytes).toString("base64");
+      await sql`
+        INSERT INTO files (id, name, mime, bytes)
+        VALUES (${fileId}, ${input.name}, ${input.mime}, decode(${b64}, 'base64'))
+      `;
+      await sql`
+        INSERT INTO customer_files (file_id, session_id, draft_id, name, mime, size_bytes, created_at)
+        VALUES (${fileId}, ${input.sessionId}, ${input.draftId}, ${input.name}, ${input.mime}, ${input.bytes.byteLength}, ${now})
+      `;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const rows = await sql`
+          SELECT body, rev, status FROM customer_drafts
+          WHERE id = ${input.draftId} AND session_id = ${input.sessionId}
+          LIMIT 1
+        `;
+        if (!rows.length) throw new Problem("Request draft not found.", 404);
+        if (String(rows[0].status) !== "draft") {
+          throw new Problem("This quote request has already been submitted.", 409);
+        }
+        const current = JSON.parse(String(rows[0].body)) as CustomerDraft;
+        if (current.attachments.length >= MAX_CUSTOMER_ATTACHMENTS) {
+          throw new Problem(
+            `You can attach up to ${MAX_CUSTOMER_ATTACHMENTS} files per request.`,
+            400,
+          );
+        }
+        const prevRev = Number(rows[0].rev ?? current.rev ?? 0);
+        const withFile: CustomerDraft = {
+          ...current,
+          attachments: [...current.attachments, attachment],
+          updatedAt: now,
+        };
+        const synced = applyDraftPatch(withFile, {});
+        const next: CustomerDraft = { ...synced, rev: prevRev + 1 };
+        const updated = await sql`
+          UPDATE customer_drafts
+          SET body = ${JSON.stringify(next)}, rev = ${next.rev}, updated_at = ${now}
+          WHERE id = ${input.draftId} AND session_id = ${input.sessionId} AND rev = ${prevRev} AND status = 'draft'
+          RETURNING id
+        `;
+        if (updated.length === 1) return { attachment, draft: next };
+      }
+      throw new Problem("Could not attach the file right now. Please retry.", 409);
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+
+  try {
+    const d = await sqliteDb();
+    d.exec("BEGIN IMMEDIATE");
+    try {
+      const row = d
+        .prepare(
+          "SELECT body, rev, status FROM customer_drafts WHERE id=? AND session_id=? LIMIT 1",
+        )
+        .get(input.draftId, input.sessionId);
+      if (!row) throw new Problem("Request draft not found.", 404);
+      if (String(row.status) !== "draft") {
+        throw new Problem("This quote request has already been submitted.", 409);
+      }
+      const current = JSON.parse(String(row.body)) as CustomerDraft;
+      if (current.attachments.length >= MAX_CUSTOMER_ATTACHMENTS) {
+        throw new Problem(
+          `You can attach up to ${MAX_CUSTOMER_ATTACHMENTS} files per request.`,
+          400,
+        );
+      }
+      d.prepare("INSERT INTO files VALUES(?,?,?,?)").run(
+        fileId,
+        input.name,
+        input.mime,
+        input.bytes,
+      );
+      d.prepare(
+        "INSERT INTO customer_files (file_id, session_id, draft_id, name, mime, size_bytes, created_at) VALUES (?,?,?,?,?,?,?)",
+      ).run(
+        fileId,
+        input.sessionId,
+        input.draftId,
+        input.name,
+        input.mime,
+        input.bytes.byteLength,
+        now,
+      );
+      const prevRev = Number(row.rev ?? current.rev ?? 0);
+      const withFile: CustomerDraft = {
+        ...current,
+        attachments: [...current.attachments, attachment],
+        updatedAt: now,
+      };
+      const synced = applyDraftPatch(withFile, {});
+      const next: CustomerDraft = { ...synced, rev: prevRev + 1 };
+      d.prepare(
+        "UPDATE customer_drafts SET body=?, rev=?, updated_at=? WHERE id=? AND session_id=?",
+      ).run(JSON.stringify(next), next.rev, now, input.draftId, input.sessionId);
+      d.exec("COMMIT");
+      return { attachment, draft: next };
+    } catch (e) {
+      d.exec("ROLLBACK");
+      throw e;
+    }
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function removeCustomerDraftFile(
+  fileId: string,
+  draftId: string,
+  sessionId: string,
+): Promise<CustomerDraft> {
+  const now = new Date().toISOString();
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const rows = await sql`
+          SELECT body, rev, status FROM customer_drafts
+          WHERE id = ${draftId} AND session_id = ${sessionId}
+          LIMIT 1
+        `;
+        if (!rows.length) throw new Problem("Request draft not found.", 404);
+        if (String(rows[0].status) !== "draft") {
+          throw new Problem("This quote request has already been submitted.", 409);
+        }
+        const current = JSON.parse(String(rows[0].body)) as CustomerDraft;
+        const prevRev = Number(rows[0].rev ?? current.rev ?? 0);
+        const next: CustomerDraft = {
+          ...current,
+          attachments: current.attachments.filter((a) => a.id !== fileId),
+          ocrSuggestions: current.ocrSuggestions.filter((s) => s.fileId !== fileId),
+          rev: prevRev + 1,
+          updatedAt: now,
+        };
+        const updated = await sql`
+          UPDATE customer_drafts
+          SET body = ${JSON.stringify(next)}, rev = ${next.rev}, updated_at = ${now}
+          WHERE id = ${draftId} AND session_id = ${sessionId} AND rev = ${prevRev} AND status = 'draft'
+          RETURNING id
+        `;
+        if (updated.length === 1) {
+          const deleted = await sql`
+            DELETE FROM customer_files
+            WHERE file_id = ${fileId} AND draft_id = ${draftId} AND session_id = ${sessionId}
+            RETURNING file_id
+          `;
+          if (deleted.length === 1) {
+            await sql`DELETE FROM files WHERE id = ${fileId}`;
+          }
+          return next;
+        }
+      }
+      throw new Problem("Could not update attachments right now. Please retry.", 409);
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  try {
+    const d = await sqliteDb();
+    d.exec("BEGIN IMMEDIATE");
+    try {
+      const row = d
+        .prepare(
+          "SELECT body, rev, status FROM customer_drafts WHERE id=? AND session_id=? LIMIT 1",
+        )
+        .get(draftId, sessionId);
+      if (!row) throw new Problem("Request draft not found.", 404);
+      if (String(row.status) !== "draft") {
+        throw new Problem("This quote request has already been submitted.", 409);
+      }
+      const current = JSON.parse(String(row.body)) as CustomerDraft;
+      const prevRev = Number(row.rev ?? current.rev ?? 0);
+      const next: CustomerDraft = {
+        ...current,
+        attachments: current.attachments.filter((a) => a.id !== fileId),
+        ocrSuggestions: current.ocrSuggestions.filter((s) => s.fileId !== fileId),
+        rev: prevRev + 1,
+        updatedAt: now,
+      };
+      d.prepare(
+        "UPDATE customer_drafts SET body=?, rev=?, updated_at=? WHERE id=? AND session_id=?",
+      ).run(JSON.stringify(next), next.rev, now, draftId, sessionId);
+      const delRes = d
+        .prepare(
+          "DELETE FROM customer_files WHERE file_id=? AND draft_id=? AND session_id=?",
+        )
+        .run(fileId, draftId, sessionId);
+      if (delRes.changes > 0) {
+        d.prepare("DELETE FROM files WHERE id=?").run(fileId);
+      }
+      d.exec("COMMIT");
+      return next;
+    } catch (e) {
+      d.exec("ROLLBACK");
+      throw e;
+    }
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function getCustomerOwnedFile(
+  fileId: string,
+  sessionId: string,
+): Promise<{
+  id: string;
+  draftId: string;
+  name: string;
+  mime: string;
+  bytes: Buffer;
+}> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT cf.file_id, cf.draft_id, f.name, f.mime, encode(f.bytes, 'base64') AS b64
+        FROM customer_files cf
+        JOIN files f ON f.id = cf.file_id
+        WHERE cf.file_id = ${fileId} AND cf.session_id = ${sessionId}
+        LIMIT 1
+      `;
+      if (!rows.length) throw new Problem("Attachment not found.", 404);
+      return {
+        id: String(rows[0].file_id),
+        draftId: String(rows[0].draft_id),
+        name: String(rows[0].name),
+        mime: String(rows[0].mime),
+        bytes: Buffer.from(String(rows[0].b64), "base64"),
+      };
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  try {
+    const d = await sqliteDb();
+    const row = d
+      .prepare(
+        `SELECT cf.file_id, cf.draft_id, f.name, f.mime, f.bytes
+         FROM customer_files cf
+         JOIN files f ON f.id = cf.file_id
+         WHERE cf.file_id = ? AND cf.session_id = ?
+         LIMIT 1`,
+      )
+      .get(fileId, sessionId);
+    if (!row) throw new Problem("Attachment not found.", 404);
+    return {
+      id: String(row.file_id),
+      draftId: String(row.draft_id),
+      name: String(row.name),
+      mime: String(row.mime),
+      bytes: Buffer.from(row.bytes as Uint8Array),
+    };
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function listCustomerDraftFileIds(
+  draftId: string,
+  sessionId: string,
+): Promise<string[]> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT file_id FROM customer_files
+        WHERE draft_id = ${draftId} AND session_id = ${sessionId}
+        ORDER BY created_at ASC
+      `;
+      return rows.map((r) => String(r.file_id));
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  const d = await sqliteDb();
+  return d
+    .prepare(
+      "SELECT file_id FROM customer_files WHERE draft_id=? AND session_id=? ORDER BY created_at ASC",
+    )
+    .all(draftId, sessionId)
+    .map((r) => String(r.file_id));
+}
+
+export async function updateCustomerAttachmentStatus(
+  draftId: string,
+  sessionId: string,
+  updates: Array<{
+    fileId: string;
+    ocrStatus: CustomerAttachment["ocrStatus"];
+    ocrNote?: string;
+  }>,
+  newSuggestions?: CustomerDraft["ocrSuggestions"],
+): Promise<CustomerDraft> {
+  const current = await getCustomerDraft(draftId, sessionId);
+  if (!current) throw new Problem("Request draft not found.", 404);
+  if (current.status !== "draft") return current;
+  const updateMap = new Map(updates.map((u) => [u.fileId, u]));
+  const updatedAttachments = current.attachments.map((att) => {
+    const u = updateMap.get(att.id);
+    if (!u) return att;
+    return {
+      ...att,
+      ocrStatus: u.ocrStatus,
+      ocrNote: u.ocrNote,
+    };
+  });
+  const now = new Date().toISOString();
+
+  // Preserve already-reviewed suggestions and replace pending ones for updated files.
+  const touchedFileIds = new Set(updates.map((u) => u.fileId));
+  const mergedSuggestions = newSuggestions
+    ? [
+        ...current.ocrSuggestions.filter(
+          (s) => !touchedFileIds.has(s.fileId) || s.status !== "pending",
+        ),
+        ...newSuggestions.filter(
+          (incoming) =>
+            !current.ocrSuggestions.some(
+              (existing) =>
+                existing.fileId === incoming.fileId &&
+                existing.field === incoming.field &&
+                existing.suggestedValue === incoming.suggestedValue &&
+                existing.status !== "pending",
+            ),
+        ),
+      ]
+    : current.ocrSuggestions;
+
+  const next: CustomerDraft = {
+    ...current,
+    attachments: updatedAttachments,
+    ocrSuggestions: mergedSuggestions,
+    rev: current.rev + 1,
+    updatedAt: now,
+  };
+
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      await sql`
+        UPDATE customer_drafts
+        SET body = ${JSON.stringify(next)}, rev = ${next.rev}, updated_at = ${now}
+        WHERE id = ${draftId} AND session_id = ${sessionId} AND status = 'draft'
+      `;
+      return next;
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  try {
+    const d = await sqliteDb();
+    d.prepare(
+      "UPDATE customer_drafts SET body=?, rev=?, updated_at=? WHERE id=? AND session_id=? AND status='draft'",
+    ).run(JSON.stringify(next), next.rev, now, draftId, sessionId);
+    return next;
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export type SubmitCustomerDraftResult = {
+  draft: CustomerDraft;
+  reference: string;
+  alreadySubmitted: boolean;
+};
+
+async function performSubmitCustomerDraft(
+  draftId: string,
+  sessionId: string,
+): Promise<SubmitCustomerDraftResult> {
+  const existing = await getCustomerDraft(draftId, sessionId);
+  if (!existing) throw new Problem("Request draft not found.", 404);
+  if (
+    existing.status === "submitted" &&
+    existing.submittedReference &&
+    existing.submittedQuoteId
+  ) {
+    return {
+      draft: existing,
+      reference: existing.submittedReference,
+      alreadySubmitted: true,
+    };
+  }
+
+  const validationErrors = validateDraftForSubmission(existing);
+  if (validationErrors.length > 0) {
+    throw new Problem(validationErrors[0], 400);
+  }
+
+  // Only include files verified as owned by this (sessionId, draftId).
+  const ownedIds = new Set(await listCustomerDraftFileIds(draftId, sessionId));
+  const ownerFiles: Attachment[] = existing.attachments
+    .filter((a) => ownedIds.has(a.id))
+    .map((a) => ({
+      name: a.name,
+      mime: a.mime,
+      url: "/api/files/" + a.id,
+    }));
+
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const now = new Date().toISOString();
+      const claimed = await sql`
+        UPDATE customer_drafts
+        SET status = 'submitting', updated_at = ${now}
+        WHERE id = ${draftId} AND session_id = ${sessionId} AND status = 'draft'
+        RETURNING body, rev
+      `;
+      if (claimed.length !== 1) {
+        // Already submitted or currently submitting in another instance — poll briefly for completion.
+        for (let i = 0; i < 12; i++) {
+          const check = await sql`
+            SELECT status, body, submitted_reference FROM customer_drafts
+            WHERE id = ${draftId} AND session_id = ${sessionId}
+            LIMIT 1
+          `;
+          if (check.length && String(check[0].status) === "submitted") {
+            const committed = JSON.parse(String(check[0].body)) as CustomerDraft;
+            return {
+              draft: committed,
+              reference: String(
+                check[0].submitted_reference || committed.submittedReference || "",
+              ),
+              alreadySubmitted: true,
+            };
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        throw new Problem(
+          "Your request is still being saved. Please retry in a moment.",
+          409,
+        );
+      }
+
+      const fresh = JSON.parse(String(claimed[0].body)) as CustomerDraft;
+      const prevRev = Number(claimed[0].rev ?? fresh.rev ?? 0);
+      try {
+        const createdQuote = await addQuote(
+          buildOwnerQuoteFromDraft(fresh, ownerFiles),
+        );
+        const reference = quoteNo(createdQuote);
+        const submittedAt = new Date().toISOString();
+        const finalized: CustomerDraft = {
+          ...fresh,
+          status: "submitted",
+          rev: prevRev + 1,
+          updatedAt: submittedAt,
+          submittedQuoteId: createdQuote.id,
+          submittedReference: reference,
+          submittedAt,
+        };
+        await sql`
+          UPDATE customer_drafts
+          SET status = 'submitted',
+              rev = ${finalized.rev},
+              body = ${JSON.stringify(finalized)},
+              submitted_quote_id = ${createdQuote.id},
+              submitted_reference = ${reference},
+              submitted_at = ${submittedAt},
+              updated_at = ${submittedAt}
+          WHERE id = ${draftId} AND session_id = ${sessionId}
+        `;
+        return {
+          draft: finalized,
+          reference,
+          alreadySubmitted: false,
+        };
+      } catch (err) {
+        await sql`
+          UPDATE customer_drafts
+          SET status = 'draft', updated_at = ${new Date().toISOString()}
+          WHERE id = ${draftId} AND session_id = ${sessionId} AND status = 'submitting'
+        `.catch(() => {});
+        throw err;
+      }
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+
+  // SQLite atomic transaction (BEGIN IMMEDIATE prevents duplicate creation under concurrent requests)
+  try {
+    const d = await sqliteDb();
+    d.exec("BEGIN IMMEDIATE");
+    try {
+      const row = d
+        .prepare(
+          "SELECT status, body, rev, submitted_quote_id, submitted_reference FROM customer_drafts WHERE id=? AND session_id=? LIMIT 1",
+        )
+        .get(draftId, sessionId);
+      if (!row) throw new Problem("Request draft not found.", 404);
+      if (String(row.status) === "submitted" && row.submitted_reference) {
+        const committed = JSON.parse(String(row.body)) as CustomerDraft;
+        d.exec("COMMIT");
+        return {
+          draft: committed,
+          reference: String(row.submitted_reference),
+          alreadySubmitted: true,
+        };
+      }
+      const fresh = JSON.parse(String(row.body)) as CustomerDraft;
+      const freshErrors = validateDraftForSubmission(fresh);
+      if (freshErrors.length > 0) {
+        throw new Problem(freshErrors[0], 400);
+      }
+      const quotePayload = buildOwnerQuoteFromDraft(fresh, ownerFiles);
+      const quoteId = randomUUID();
+      const inserted = d
+        .prepare("INSERT INTO quotes(id,rev,body) VALUES (?,0,'{}')")
+        .run(quoteId);
+      const createdQuote = buildQuote(
+        quotePayload,
+        quoteId,
+        Number(inserted.lastInsertRowid),
+      );
+      d.prepare("UPDATE quotes SET body=? WHERE id=?").run(
+        JSON.stringify(createdQuote),
+        quoteId,
+      );
+
+      const reference = quoteNo(createdQuote);
+      const submittedAt = new Date().toISOString();
+      const prevRev = Number(row.rev ?? fresh.rev ?? 0);
+      const finalized: CustomerDraft = {
+        ...fresh,
+        status: "submitted",
+        rev: prevRev + 1,
+        updatedAt: submittedAt,
+        submittedQuoteId: createdQuote.id,
+        submittedReference: reference,
+        submittedAt,
+      };
+      d.prepare(
+        `UPDATE customer_drafts
+         SET status='submitted', rev=?, body=?, submitted_quote_id=?, submitted_reference=?, submitted_at=?, updated_at=?
+         WHERE id=? AND session_id=?`,
+      ).run(
+        finalized.rev,
+        JSON.stringify(finalized),
+        createdQuote.id,
+        reference,
+        submittedAt,
+        submittedAt,
+        draftId,
+        sessionId,
+      );
+      d.exec("COMMIT");
+      return {
+        draft: finalized,
+        reference,
+        alreadySubmitted: false,
+      };
+    } catch (e) {
+      d.exec("ROLLBACK");
+      throw e;
+    }
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function submitCustomerDraft(
+  draftId: string,
+  sessionId: string,
+): Promise<SubmitCustomerDraftResult> {
+  const lockKey = `${sessionId}:${draftId}`;
+  const inFlight = activeSubmitPromises.get(lockKey);
+  if (inFlight) return inFlight;
+  const promise = performSubmitCustomerDraft(draftId, sessionId).finally(() => {
+    if (activeSubmitPromises.get(lockKey) === promise) {
+      activeSubmitPromises.delete(lockKey);
+    }
+  });
+  activeSubmitPromises.set(lockKey, promise);
+  return promise;
+}
+

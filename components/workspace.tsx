@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileCheck2,
   FileText,
+  Globe,
   Image as ImageIcon,
   Inbox,
   Layers2,
@@ -76,6 +77,18 @@ type DossierProps = {
   onOpen: (p: Panel) => void;
   onShowDraft: (d: Draft) => void;
 };
+
+function ChannelIcon({
+  channel,
+  size,
+}: {
+  channel: Quote["channel"];
+  size: number;
+}) {
+  if (channel === "Outlook") return <Mail size={size} />;
+  if (channel === "Web") return <Globe size={size} />;
+  return <Phone size={size} />;
+}
 
 function Dossier({
   q,
@@ -161,11 +174,7 @@ function Dossier({
           <div>
             <dt>Intake</dt>
             <dd>
-              {q.channel === "Outlook" ? (
-                <Mail size={13} />
-              ) : (
-                <Phone size={13} />
-              )}
+              <ChannelIcon channel={q.channel} size={13} />
               {q.channel}
             </dd>
           </div>
@@ -233,7 +242,7 @@ function Dossier({
           className="read-request"
           onClick={() => onOpen("request")}
         >
-          {q.channel === "Outlook" ? <Mail size={15} /> : <Phone size={15} />}
+          <ChannelIcon channel={q.channel} size={15} />
           Customer request
           <ChevronRight size={15} />
         </button>
@@ -758,6 +767,7 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
                           <b>{v.title}</b>
                           <small>
                             {quoteNo(v)} · {v.customer}
+                            {v.channel === "Web" ? " · Web" : ""}
                             {v.sample ? " · Sample" : ""}
                           </small>
                         </span>
@@ -852,11 +862,7 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
           {panel === "request" && (
             <div className="form">
               <div className="source-meta">
-                {q.channel === "Outlook" ? (
-                  <Mail size={16} />
-                ) : (
-                  <Phone size={16} />
-                )}
+                <ChannelIcon channel={q.channel} size={16} />
                 <span>
                   {q.customer} · {q.email} · {q.channel}
                 </span>
@@ -864,7 +870,11 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
               <p className="request">{q.notes}</p>
               {q.evidence && (
                 <div className="reply">
-                  <b>Reviewed product details</b>
+                  <b>
+                    {q.channel === "Web"
+                      ? "Web request details & verification notes"
+                      : "Reviewed product details"}
+                  </b>
                   <p className="preserve">{q.evidence}</p>
                 </div>
               )}
@@ -996,7 +1006,9 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
                     setActivity(
                       r.clarification.sample
                         ? "Clarification saved to the sample mailbox."
-                        : "Outlook clarification draft created.",
+                        : r.clarification.url
+                          ? "Outlook clarification draft created."
+                          : "Clarification draft saved for " + r.email + ".",
                     );
                     showDraft(r.clarification);
                   }
@@ -1004,7 +1016,9 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
               >
                 {q.sample
                   ? "Save sample clarification draft"
-                  : "Create Outlook clarification draft"}
+                  : !data.outlook && q.channel === "Web"
+                    ? "Save clarification draft"
+                    : "Create Outlook clarification draft"}
               </Button>
             </div>
           )}
@@ -1198,7 +1212,11 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
           {panel === "draft" && draft && (
             <div className="form">
               <span className="chip">
-                {draft.sample ? "Sample mailbox draft" : "Outlook draft"}
+                {draft.sample
+                  ? "Sample mailbox draft"
+                  : draft.url
+                    ? "Outlook draft"
+                    : "Workspace draft"}
               </span>
               <p>
                 To <b>{q.email}</b>
