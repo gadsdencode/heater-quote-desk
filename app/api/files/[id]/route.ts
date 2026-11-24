@@ -6,7 +6,7 @@ export async function GET(
 ) {
   try {
     guard(req);
-    const f = file((await c.params).id);
+    const f = await file((await c.params).id);
     return new Response(new Uint8Array(f.bytes), {
       headers: {
         "Content-Type": f.mime,

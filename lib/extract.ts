@@ -108,7 +108,7 @@ export async function extract(notes: string, ids: string[]) {
     { type: "text", text: notes || "Read this source." },
   ];
   for (const id of ids.slice(0, 4)) {
-    const f = file(id);
+    const f = await file(id);
     if (textOnly) {
       const text = await readSourceText(f);
       if (text) sourceTexts.push(text);

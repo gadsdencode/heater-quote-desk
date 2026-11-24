@@ -8,7 +8,7 @@ export async function GET(
 ) {
   try {
     guard(req);
-    const q = getQuote((await c.params).id);
+    const q = await getQuote((await c.params).id);
     return new Response(Buffer.from(await quotePDF(q)), {
       headers: {
         "Content-Type": "application/pdf",

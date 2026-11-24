@@ -40,13 +40,18 @@ export async function GET(req: Request) {
     const u = new URL(req.url);
     if (u.searchParams.get("view") === "inbox")
       return Response.json(await inbox());
+    const [quoteList, recordList, acct] = await Promise.all([
+      quotes(),
+      records(),
+      account(),
+    ]);
     return Response.json({
-      quotes: quotes(),
-      records: records(),
+      quotes: quoteList,
+      records: recordList,
       ai: Boolean(modelServer()),
       modelLabel: modelLabel(),
       outlook: outlookConfigured(),
-      account: Boolean(await account()),
+      account: Boolean(acct),
     });
   } catch (e) {
     return failure(e);
@@ -58,8 +63,8 @@ const locksGlobal = globalThis as typeof globalThis & {
   quoteLocks?: Set<string>;
 };
 const locks = (locksGlobal.quoteLocks ??= new Set());
-function attachment(id: string): Attachment {
-  const f = file(id);
+async function attachment(id: string): Promise<Attachment> {
+  const f = await file(id);
   return { name: f.name, mime: f.mime, url: "/api/files/" + id };
 }
 export async function POST(req: Request) {
@@ -78,7 +83,7 @@ export async function POST(req: Request) {
       )
         throw new Problem("Choose a JPG, PNG, WebP or PDF up to 8 MB.");
       return Response.json(
-        saveFile(
+        await saveFile(
           f.name.slice(0, 255),
           f.type,
           new Uint8Array(await f.arrayBuffer()),
@@ -105,9 +110,9 @@ export async function POST(req: Request) {
       });
     }
     if (b.action === "sample") {
-      const seed = quotes().find((q) => q.sample)!;
+      const seed = (await quotes()).find((q) => q.sample)!;
       return Response.json(
-        addQuote({
+        await addQuote({
           title: seed.title,
           customer: seed.customer,
           email: seed.email,
@@ -128,15 +133,15 @@ export async function POST(req: Request) {
         throw new Problem("Select a message from the connected inbox.");
       const existing =
         b.sourceId &&
-        quotes().find(
+        (await quotes()).find(
           (q) => q.sourceId === b.sourceId && q.mailbox === mailbox,
         );
       return Response.json(
         existing ||
-          addQuote({
+          (await addQuote({
             ...v,
             channel,
-            files: ids.parse(b.files).map(attachment),
+            files: await Promise.all(ids.parse(b.files).map(attachment)),
             sample: false,
             mailbox,
             sourceId:
@@ -147,19 +152,26 @@ export async function POST(req: Request) {
               channel === "Outlook"
                 ? z.string().max(2048).parse(b.conversationId)
                 : undefined,
-          }),
+          })),
       );
     }
     if (b.action === "record") {
       const fields = recordFields.parse(b),
-        original = attachment(z.string().uuid().parse(b.file));
-      const exists = records().find((r) => r.original.url === original.url);
+        original = await attachment(z.string().uuid().parse(b.file));
+      const exists = (await records()).find(
+        (r) => r.original.url === original.url,
+      );
       return Response.json(
         exists ||
-          addRecord({ ...fields, id: randomUUID(), sample: false, original }),
+          (await addRecord({
+            ...fields,
+            id: randomUUID(),
+            sample: false,
+            original,
+          })),
       );
     }
-    const q = getQuote(z.string().uuid().parse(b.id)),
+    const q = await getQuote(z.string().uuid().parse(b.id)),
       rev = z.number().int().parse(b.rev);
     if (q.rev !== rev)
       throw new Problem(
@@ -172,7 +184,7 @@ export async function POST(req: Request) {
     try {
       if (q.approved && b.action !== "deliver")
         throw new Problem("This quote has already been approved.", 409);
-      const matches = matchesFor(q, records());
+      const matches = matchesFor(q, await records());
       switch (b.action) {
         case "clarify": {
           if (q.confirmed)
@@ -256,7 +268,7 @@ export async function POST(req: Request) {
         default:
           throw new Problem("Unknown quote action.");
       }
-      return Response.json(save(q, rev));
+      return Response.json(await save(q, rev));
     } finally {
       locks.delete(q.id);
     }
