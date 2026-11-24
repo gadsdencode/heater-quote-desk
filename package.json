@@ -1,0 +1,44 @@
+{
+  "name": "heater-quote-desk",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "scripts": {
+    "dev": "node scripts/run.mjs next dev --hostname localhost",
+    "build": "node scripts/run.mjs next build --webpack",
+    "start": "node scripts/run.mjs next start --hostname localhost",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/run.mjs playwright test"
+  },
+  "dependencies": {
+    "@azure/msal-node": "^3.8.0",
+    "@copilotkit/react-core": "1.90.2",
+    "@copilotkit/runtime": "1.90.2",
+    "@fontsource-variable/dm-sans": "^5",
+    "@fontsource/barlow-condensed": "^5",
+    "@radix-ui/react-slot": "^1.2.3",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^0.577.0",
+    "motion": "^12",
+    "next": "16.4.6",
+    "openai": "^6",
+    "pdf-lib": "^1.17.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tailwind-merge": "^3",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56",
+    "@tailwindcss/postcss": "4.1.18",
+    "@types/node": "^22.15",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "prettier": "3.6.2",
+    "tailwindcss": "4.1.18",
+    "typescript": "~5.9.3"
+  }
+}

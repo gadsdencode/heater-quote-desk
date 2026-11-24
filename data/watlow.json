@@ -1,0 +1,22 @@
+[
+  {
+    "part": "G4A87-L12",
+    "description": "Watlow FIREROD cartridge heater",
+    "voltage": 240,
+    "watts": 250,
+    "lengthIn": 4,
+    "diameterIn": 0.375,
+    "url": "https://watlow.cld.bz/Watlow-Heating-Solutions/41/",
+    "page": 37
+  },
+  {
+    "part": "G6A92-L12",
+    "description": "Watlow FIREROD cartridge heater",
+    "voltage": 240,
+    "watts": 250,
+    "lengthIn": 6,
+    "diameterIn": 0.375,
+    "url": "https://watlow.cld.bz/Watlow-Heating-Solutions/42/",
+    "page": 38
+  }
+]

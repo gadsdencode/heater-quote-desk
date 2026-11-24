@@ -1,0 +1,21 @@
+import { guard, failure } from "@/lib/http";
+import { signIn, finishSignIn } from "@/lib/outlook";
+export async function GET(
+  req: Request,
+  ctx: { params: Promise<{ action: string }> },
+) {
+  try {
+    guard(req);
+    const { action } = await ctx.params;
+    if (action === "connect") return Response.redirect(await signIn());
+    if (action === "callback") {
+      await finishSignIn(new URL(req.url));
+      return Response.redirect(
+        new URL("/", process.env.APP_ORIGIN || "http://localhost:3000"),
+      );
+    }
+    return new Response(null, { status: 404 });
+  } catch (e) {
+    return failure(e);
+  }
+}

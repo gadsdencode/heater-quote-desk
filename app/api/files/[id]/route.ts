@@ -1,0 +1,23 @@
+import { file } from "@/lib/store";
+import { guard, failure } from "@/lib/http";
+export async function GET(
+  req: Request,
+  c: { params: Promise<{ id: string }> },
+) {
+  try {
+    guard(req);
+    const f = file((await c.params).id);
+    return new Response(new Uint8Array(f.bytes), {
+      headers: {
+        "Content-Type": f.mime,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox",
+        "Cache-Control": "private, no-store",
+        "Content-Disposition":
+          "inline; filename*=UTF-8''" + encodeURIComponent(f.name),
+      },
+    });
+  } catch (e) {
+    return failure(e);
+  }
+}

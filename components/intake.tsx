@@ -1,0 +1,260 @@
+"use client";
+import { useState } from "react";
+import { Mail, Phone, Paperclip, ScanText, Inbox } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { api, uploadFile, fileId, type Workspace } from "@/lib/client";
+import type { Attachment, Quote } from "@/lib/domain";
+type Entry = {
+  title: string;
+  customer: string;
+  email: string;
+  notes: string;
+  quantity: number;
+  files: Attachment[];
+  sourceId?: string;
+  conversationId?: string;
+};
+type MailRow = {
+  id: string;
+  subject: string;
+  from: { emailAddress: { name: string; address: string } };
+};
+export function Intake({
+  data,
+  done,
+}: {
+  data: Workspace;
+  done: (q: Quote) => void;
+}) {
+  const [channel, setChannel] = useState<"Phone" | "Outlook">("Phone"),
+    [list, setList] = useState<MailRow[]>([]),
+    [busy, setBusy] = useState(false),
+    [err, setErr] = useState("");
+  const [entry, set] = useState<Entry>({
+    title: "",
+    customer: "",
+    email: "",
+    notes: "",
+    quantity: 1,
+    files: [],
+  });
+  function field<K extends keyof Entry>(key: K, value: Entry[K]) {
+    set((v) => ({ ...v, [key]: value }));
+  }
+  async function work(fn: () => Promise<void>) {
+    setBusy(true);
+    setErr("");
+    try {
+      await fn();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function pickMail(id: string) {
+    const mail = await api<Omit<Entry, "quantity">>({
+      action: "read-mail",
+      id,
+    });
+    set({ ...mail, quantity: 1 });
+  }
+  return (
+    <>
+      <div className="switcher">
+        {(["Phone", "Outlook"] as const).map((v, i) => (
+          <button
+            key={v}
+            aria-pressed={channel === v}
+            disabled={busy}
+            onClick={() => {
+              setChannel(v);
+              set({
+                title: "",
+                customer: "",
+                email: "",
+                notes: "",
+                quantity: 1,
+                files: [],
+              });
+              if (v === "Outlook" && data.account)
+                void work(async () =>
+                  setList(await api<MailRow[]>(undefined, "?view=inbox")),
+                );
+            }}
+          >
+            {i ? <Mail /> : <Phone />}
+            {v === "Phone" ? "Phone call" : "Outlook inbox"}
+          </button>
+        ))}
+      </div>
+      {channel === "Outlook" && !entry.sourceId ? (
+        <div className="stack">
+          <button
+            type="button"
+            className="listrow"
+            disabled={busy}
+            onClick={() =>
+              work(async () => done(await api<Quote>({ action: "sample" })))
+            }
+          >
+            <Inbox size={22} />
+            <span>
+              <b>Import sample email</b>
+              <small>Northline Molding · Two Watlow cartridge heaters</small>
+            </span>
+          </button>
+          <h3>
+            {data.account
+              ? "Choose a customer email"
+              : "Connect the owner’s Outlook mailbox"}
+          </h3>
+          {data.account ? (
+            list.map((m) => (
+              <button
+                disabled={busy}
+                className="listrow"
+                key={m.id}
+                onClick={() => work(() => pickMail(m.id))}
+              >
+                {m.subject}
+                <small>{m.from.emailAddress.name}</small>
+              </button>
+            ))
+          ) : data.outlook ? (
+            <a className="primarylink" href="/api/outlook/connect">
+              Connect Outlook
+            </a>
+          ) : (
+            <p>
+              Set the Microsoft app registration values in .env.local to import
+              email and photos. The sample request is available in the quote
+              queue.
+            </p>
+          )}
+        </div>
+      ) : (
+        <form
+          className="form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void work(async () =>
+              done(
+                await api<Quote>({
+                  ...entry,
+                  action: "create",
+                  channel,
+                  files: entry.files.map(fileId),
+                }),
+              ),
+            );
+          }}
+        >
+          <div className="two">
+            <label>
+              Customer
+              <input
+                required
+                value={entry.customer}
+                onChange={(e) => field("customer", e.target.value)}
+              />
+            </label>
+            <label>
+              Contact email
+              <input
+                required
+                type="email"
+                value={entry.email}
+                onChange={(e) => field("email", e.target.value)}
+              />
+            </label>
+          </div>
+          <label>
+            Request notes
+            <textarea
+              required
+              rows={4}
+              value={entry.notes}
+              onChange={(e) => field("notes", e.target.value)}
+            />
+          </label>
+          <label className="upload">
+            <Paperclip size={16} /> Add photos or a PDF
+            <input
+              type="file"
+              multiple
+              accept="image/png,image/jpeg,image/webp,application/pdf"
+              disabled={busy}
+              onChange={(e) => {
+                const files = Array.from(e.target.files || []);
+                void work(async () => {
+                  const added = await Promise.all(files.map(uploadFile));
+                  set((v) => ({ ...v, files: [...v.files, ...added] }));
+                });
+              }}
+            />
+          </label>
+          {entry.files.map((f) => (
+            <a key={f.url} href={f.url} target="_blank" rel="noreferrer">
+              {f.name}
+            </a>
+          ))}
+          {data.ai && (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy || (!entry.notes && !entry.files.length)}
+              onClick={() =>
+                work(async () => {
+                  const v = await api<Record<string, string>>({
+                    action: "extract",
+                    notes: entry.notes,
+                    files: entry.files.map(fileId),
+                  });
+                  set((e) => ({
+                    ...e,
+                    title: v.title || e.title,
+                    customer: e.customer || v.customer,
+                    quantity:
+                      Number(v.quantity) > 0 ? Number(v.quantity) : e.quantity,
+                    notes: e.notes || v.notes,
+                  }));
+                })
+              }
+            >
+              <ScanText /> Read request with AI
+            </Button>
+          )}
+          <div className="two">
+            <label>
+              Quote title
+              <input
+                required
+                value={entry.title}
+                onChange={(e) => field("title", e.target.value)}
+              />
+            </label>
+            <label>
+              Quantity
+              <input
+                required
+                type="number"
+                min="1"
+                max="10000"
+                value={entry.quantity}
+                onChange={(e) => field("quantity", Number(e.target.value))}
+              />
+            </label>
+          </div>
+          <Button disabled={busy}>Create quote</Button>
+        </form>
+      )}
+      {busy && <p role="status">Working…</p>}
+      {err && (
+        <p role="alert" className="error">
+          {err}
+        </p>
+      )}
+    </>
+  );
+}

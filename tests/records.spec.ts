@@ -1,0 +1,54 @@
+import { test, expect } from "@playwright/test";
+import { join } from "node:path";
+test("review a batch beside each original and save corrected fields", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Source library", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Import records" }).click();
+  await page
+    .locator("input[type=file]")
+    .setInputFiles(
+      ["NLM-1041.pdf", "NLM-1086.pdf"].map((f) =>
+        join(process.cwd(), "public", "samples", f),
+      ),
+    );
+  await expect(page.locator('iframe[title="Scanned original"]')).toBeVisible();
+  for (const [i, part] of ["G4A87-L12", "G6A92-L12"].entries()) {
+    if (!i && process.env.QUOTE_LIVE_AI_TEST !== "1") {
+      await page
+        .getByRole("button", { name: "Extract fields with AI" })
+        .click();
+      await expect(page.getByLabel("Customer", { exact: true })).toHaveValue(
+        "Northline Molding",
+      );
+    }
+    await page
+      .getByLabel("Customer", { exact: true })
+      .fill("Imported sample buyer");
+    await page.getByLabel("Manufacturer", { exact: true }).fill("Watlow");
+    await page.getByLabel("Part number", { exact: true }).fill(part);
+    await page.getByLabel("Item description").fill("Cartridge heater");
+    await page.getByLabel("Quote or order number").fill("Imported " + i);
+    await page.getByLabel("Record date").fill("2025-11-06");
+    await page.getByLabel("Last quoted unit price ($)").fill("165");
+    await page.getByRole("button", { name: "Verify and save record" }).click();
+    if (!i)
+      await expect(page.getByLabel("Part number", { exact: true })).toHaveValue(
+        "",
+      );
+  }
+  await expect(page.getByText("Verified record saved.")).toBeVisible();
+  await page.getByRole("button", { name: "Close dialog" }).click();
+  await page
+    .getByPlaceholder("Search verified records…")
+    .fill("Imported sample buyer");
+  await expect(page.locator("a.listrow")).toHaveCount(2);
+  const source = await page.locator("a.listrow").first().getAttribute("href");
+  expect((await request.get(source!)).headers()["content-type"]).toBe(
+    "application/pdf",
+  );
+});
