@@ -157,3 +157,94 @@ test("CopilotKit runtime discovers the default quote agent", async ({
   expect(res.status()).toBe(200);
   expect(await res.text()).toContain("default");
 });
+test("a shared 240 V reply stays pending until the 6-inch heater is named", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(90000);
+  async function clarifiedSample() {
+    const created: Quote = await (
+      await request.post("/api/desk", { data: { action: "sample" } })
+    ).json();
+    const saved = await request.post("/api/desk", {
+      data: { id: created.id, rev: created.rev, action: "clarify" },
+    });
+    expect(saved.ok()).toBeTruthy();
+    return (await saved.json()) as Quote;
+  }
+  async function reply(quote: Quote, text: string) {
+    const saved = await request.post("/api/desk", {
+      data: { id: quote.id, rev: quote.rev, action: "reply", text },
+    });
+    expect(saved.ok()).toBeTruthy();
+    return (await saved.json()) as Quote;
+  }
+  const ambiguous = await reply(await clarifiedSample(), "Yes, 240 V");
+  expect(ambiguous.confirmed).toBeNull();
+  expect(ambiguous.priceCents).toBeNull();
+  expect(ambiguous.approved).toBeNull();
+  for (const match of ["history-NLM-1041", "history-NLM-1086"]) {
+    const denied = await request.post("/api/desk", {
+      data: {
+        id: ambiguous.id,
+        rev: ambiguous.rev,
+        action: "confirm",
+        match,
+      },
+    });
+    expect(denied.status()).toBe(409);
+    expect((await denied.json()).error).toContain("ambiguous");
+  }
+  await page.goto("/");
+  await expect(page.getByText("Yes, 240 V", { exact: true })).toBeVisible();
+  await expect(page.locator(".status")).toContainText("Pending identification");
+  await expect(page.getByRole("heading", { name: "Quote line" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Review matching parts" }).click();
+  await expect(
+    page.getByRole("button", { name: "Confirm G4A87-L12" }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Confirm G6A92-L12" }),
+  ).toBeDisabled();
+  await page.getByRole("button", { name: "Close dialog" }).click();
+  await page
+    .getByRole("button", { name: "Ask copilot about this quote" })
+    .click();
+  const pendingChat = page.getByRole("region", { name: "Quote conversation" });
+  await expect(
+    pendingChat.getByText("Compare the matches", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    pendingChat.getByText("Review the customer’s choice", { exact: true }),
+  ).toHaveCount(0);
+
+  const selected = await reply(await clarifiedSample(), "the 6-inch one");
+  expect(selected.confirmed).toBeNull();
+  await page.goto("/");
+  await expect(page.getByText("the 6-inch one", { exact: true })).toBeVisible();
+  await page
+    .getByRole("button", { name: "Ask copilot about this quote" })
+    .click();
+  const conversation = page.getByRole("region", { name: "Quote conversation" });
+  await conversation
+    .getByText("Review the customer’s choice", { exact: true })
+    .click();
+  await expect(conversation.getByText("G6A92-L12", { exact: true })).toBeVisible({
+    timeout: 30000,
+  });
+  await expect(
+    conversation.getByRole("link", { name: "NLM-1086" }),
+  ).toBeVisible();
+  await expect(
+    conversation.getByRole("button", { name: "Confirm this part" }),
+  ).toBeEnabled();
+  await expect(page.getByRole("heading", { name: "Quote line" })).toHaveCount(0);
+  await conversation.getByRole("button", { name: "Confirm this part" }).click();
+  await expect(page.locator(".lineitem")).toContainText("G6A92-L12");
+  await expect(page.locator(".lineitem")).toContainText("Qty 2");
+  await expect(page.locator(".lineitem")).toContainText("Unit price —");
+  await expect(page.getByText("$180.00")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Approve quote" })).toHaveCount(
+    0,
+  );
+});

@@ -3,13 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "engines": {
-    "node": ">=22.14.0"
+    "node": "22.14.0"
   },
   "scripts": {
     "dev": "node scripts/run.mjs next dev --hostname localhost",
     "build": "node scripts/run.mjs next build --webpack",
     "start": "node scripts/run.mjs next start --hostname localhost",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node scripts/run.mjs tsc --noEmit",
     "test": "node scripts/run.mjs playwright test"
   },
   "dependencies": {

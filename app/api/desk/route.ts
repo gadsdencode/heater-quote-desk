@@ -192,7 +192,13 @@ export async function POST(req: Request) {
         case "reply": {
           if (!q.clarification)
             throw new Problem("Prepare a clarification first.");
-          if (q.sample)
+          const explicit =
+            typeof b.text === "string" && b.text.trim()
+              ? z.string().trim().min(1).max(16000).parse(b.text)
+              : "";
+          if (explicit && !q.conversationId)
+            q.replies.push({ id: randomUUID(), text: explicit });
+          else if (q.sample)
             q.replies = [
               {
                 id: "sample-reply",

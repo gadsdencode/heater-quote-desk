@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import {
   Archive,
@@ -57,11 +57,12 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
     [tab, setTab] = useState<"Workbench" | "Quote queue" | "Source library">(
       "Workbench",
     );
-  const [chatFor, setChatFor] = useState<string | null>(null),
+  const [chatOpen, setChatOpen] = useState(true),
     [panel, setPanel] = useState<Panel>(null),
     [busy, setBusy] = useState(false),
     [err, setErr] = useState(""),
     [note, setNote] = useState("");
+  const chatRef = useRef<HTMLElement | null>(null);
   const [query, setQuery] = useState(""),
     [cost, setCost] = useState(""),
     [markup, setMarkup] = useState("25"),
@@ -85,6 +86,19 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
     setTab("Workbench");
     setErr("");
     setPanel(null);
+    setChatOpen(true);
+  }
+  function focusCopilot() {
+    setChatOpen(true);
+    requestAnimationFrame(() => {
+      const region = chatRef.current;
+      if (!region) return;
+      region.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      const input = region.querySelector<HTMLElement>(
+        "textarea, input[type='text'], [contenteditable='true']",
+      );
+      input?.focus();
+    });
   }
   function open(p: Panel) {
     setErr("");
@@ -280,7 +294,181 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
               ))}
             </div>
             <div className="workgrid">
-              <section className="maincol">
+              <section className="copilot-col" aria-label="Quote copilot workspace">
+                <div className={chatOpen ? "copilot-stage" : "copilot-stage collapsed"}>
+                  <article className="copanel">
+                    <div className="cohead">
+                      <div className="copicon">
+                        <Sparkles />
+                      </div>
+                      <div className="cotitle">
+                        <h2>Quote copilot</h2>
+                        <div className="status">
+                          <span />
+                          {state}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="cotoggle"
+                        aria-expanded={chatOpen}
+                        onClick={() => setChatOpen((openNow) => !openNow)}
+                      >
+                        {chatOpen ? "Minimize" : "Expand chat"}
+                      </button>
+                    </div>
+                    <BlurFade
+                      key={state + q.replies.length}
+                      blur="1px"
+                      duration={0.2}
+                    >
+                      <h3>
+                        {q.confirmed
+                          ? q.approved
+                            ? "Quote approved"
+                            : q.costCents === null
+                              ? "Current cost needed"
+                              : "Price ready for review"
+                          : q.replies.length
+                            ? "Reply received"
+                            : q.clarification
+                              ? "Waiting for clarification"
+                              : uniqueParts > 1
+                                ? "A detail needs clarification"
+                                : uniqueParts
+                                  ? "A possible match"
+                                  : "More information needed"}
+                      </h3>
+                      <p>{insight}</p>
+                    </BlurFade>
+                    <div className="coactions">
+                      <Button
+                        className="accent"
+                        disabled={busy}
+                        onClick={nextStep}
+                      >
+                        {q.confirmed ? <FileCheck2 /> : <MessageSquare />}
+                        {nextLabel}
+                      </Button>
+                      <button
+                        type="button"
+                        className="ask"
+                        aria-expanded={chatOpen}
+                        onClick={focusCopilot}
+                      >
+                        <Sparkles size={15} />
+                        Ask copilot about this quote
+                        <ChevronRight size={15} />
+                      </button>
+                    </div>
+                  </article>
+                  {chatOpen && (
+                    <section
+                      ref={chatRef}
+                      className="chatcard"
+                      aria-label="Quote conversation"
+                    >
+                      {data.ai ? (
+                        <Chat
+                          key={q.id}
+                          q={q}
+                          matches={matches}
+                          open={open}
+                          confirm={confirm}
+                        />
+                      ) : (
+                        <p className="chat-empty">
+                          Set QUOTE_LLM_BASE_URL and QUOTE_MODEL in .env.local
+                          and restart the app to connect your model server.
+                        </p>
+                      )}
+                    </section>
+                  )}
+                </div>
+              </section>
+              <aside className="context-col">
+                <article className="card summary">
+                  <div className="summary-head">
+                    <div className="sectitle">
+                      <ClipboardList size={18} />
+                      <h2>Quote details</h2>
+                    </div>
+                    {q.clarification && (
+                      <button
+                        className="textlink"
+                        onClick={() => showDraft(q.clarification!)}
+                      >
+                        View clarification draft
+                      </button>
+                    )}
+                  </div>
+                  <dl>
+                    <div>
+                      <dt>Requested quantity</dt>
+                      <dd>{q.quantity} units</dd>
+                    </div>
+                    <div>
+                      <dt>Source records</dt>
+                      <dd>{sources.length}</dd>
+                    </div>
+                    <div>
+                      <dt>Current unit price</dt>
+                      <dd>
+                        {q.priceCents === null ? "—" : money(q.priceCents)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Quote total</dt>
+                      <dd>
+                        {q.priceCents === null
+                          ? "—"
+                          : money(q.priceCents * q.quantity)}
+                      </dd>
+                    </div>
+                  </dl>
+                </article>
+                {q.confirmed && (
+                  <article className="card">
+                    <div className="cardhead">
+                      <div className="sectitle">
+                        <span className="iconbox">
+                          <ClipboardList />
+                        </span>
+                        <h2>Quote line</h2>
+                      </div>
+                      <span className="chip good">
+                        <Check />
+                        Confirmed
+                      </span>
+                    </div>
+                    <div className="lineitem">
+                      <b>{q.confirmed.part}</b>
+                      <span>Qty {q.quantity}</span>
+                      <span>
+                        Unit price{" "}
+                        <strong>
+                          {q.priceCents === null ? "—" : money(q.priceCents)}
+                        </strong>
+                      </span>
+                    </div>
+                    <p className="muted">
+                      Last quoted unit price ·{" "}
+                      {q.confirmed.lastCents === null
+                        ? "Unavailable"
+                        : money(q.confirmed.lastCents)}{" "}
+                      (reference)
+                    </p>
+                    {q.approved && (
+                      <a
+                        href={"/api/quotes/" + q.id + "/pdf"}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Open branded quote PDF <ArrowUpRight size={14} />
+                      </a>
+                    )}
+                  </article>
+                )}
                 <article className="card">
                   <div className="cardhead">
                     <div className="sectitle">
@@ -364,7 +552,7 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
                         <div className="particon">
                           <Box />
                         </div>
-                        <div>
+                        <div className="matchinfo">
                           <b>{m.part}</b>
                           <p>{m.description}</p>
                           <small>{m.specs}</small>
@@ -390,152 +578,6 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
                       </p>
                     )}
                   </div>
-                </article>
-                {q.confirmed && (
-                  <article className="card">
-                    <div className="cardhead">
-                      <div className="sectitle">
-                        <span className="iconbox">
-                          <ClipboardList />
-                        </span>
-                        <h2>Quote line</h2>
-                      </div>
-                      <span className="chip good">
-                        <Check />
-                        Confirmed
-                      </span>
-                    </div>
-                    <div className="lineitem">
-                      <b>{q.confirmed.part}</b>
-                      <span>Qty {q.quantity}</span>
-                      <span>
-                        Unit price{" "}
-                        <strong>
-                          {q.priceCents === null ? "—" : money(q.priceCents)}
-                        </strong>
-                      </span>
-                    </div>
-                    <p className="muted">
-                      Last quoted unit price ·{" "}
-                      {q.confirmed.lastCents === null
-                        ? "Unavailable"
-                        : money(q.confirmed.lastCents)}{" "}
-                      (reference)
-                    </p>
-                    {q.approved && (
-                      <a
-                        href={"/api/quotes/" + q.id + "/pdf"}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        Open branded quote PDF <ArrowUpRight size={14} />
-                      </a>
-                    )}
-                  </article>
-                )}
-              </section>
-              <aside className="sidecol">
-                <article className="copanel">
-                  <div className="cohead">
-                    <div className="copicon">
-                      <Sparkles />
-                    </div>
-                    <div>
-                      <h2>Quote copilot</h2>
-                    </div>
-                  </div>
-                  <BlurFade
-                    key={state + q.replies.length}
-                    blur="1px"
-                    duration={0.2}
-                  >
-                    <div className="status">
-                      <span />
-                      {state}
-                    </div>
-                    <h3>
-                      {q.confirmed
-                        ? q.approved
-                          ? "Quote approved"
-                          : q.costCents === null
-                            ? "Current cost needed"
-                            : "Price ready for review"
-                        : q.replies.length
-                          ? "Reply received"
-                          : q.clarification
-                            ? "Waiting for clarification"
-                            : uniqueParts > 1
-                              ? "A detail needs clarification"
-                              : uniqueParts
-                                ? "A possible match"
-                                : "More information needed"}
-                    </h3>
-                    <p>{insight}</p>
-                  </BlurFade>
-                  <Button className="accent" disabled={busy} onClick={nextStep}>
-                    {q.confirmed ? <FileCheck2 /> : <MessageSquare />}
-                    {nextLabel}
-                  </Button>
-                  <button
-                    className="ask"
-                    aria-expanded={chatFor === q.id}
-                    onClick={() => setChatFor(chatFor === q.id ? null : q.id)}
-                  >
-                    <Sparkles size={15} />{" "}
-                    {chatFor === q.id
-                      ? "Close conversation"
-                      : "Ask copilot about this quote"}{" "}
-                    <ChevronRight size={15} />
-                  </button>
-                </article>
-                {chatFor === q.id && (
-                  <section
-                    className="card chatcard"
-                    aria-label="Quote conversation"
-                  >
-                    {data.ai ? (
-                      <Chat
-                        key={q.id}
-                        q={q}
-                        matches={matches}
-                        open={open}
-                        confirm={confirm}
-                      />
-                    ) : (
-                      <p>
-                        Set QUOTE_LLM_BASE_URL and QUOTE_MODEL in .env.local and
-                        restart the app to connect your model server.
-                      </p>
-                    )}
-                  </section>
-                )}
-                <article className="card summary">
-                  <div className="sectitle">
-                    <ClipboardList size={18} />
-                    <h2>Quote details</h2>
-                  </div>
-                  <dl>
-                    <dt>Requested quantity</dt>
-                    <dd>{q.quantity} units</dd>
-                    <dt>Source records</dt>
-                    <dd>{sources.length}</dd>
-                    <dt>Current unit price</dt>
-                    <dd>{q.priceCents === null ? "—" : money(q.priceCents)}</dd>
-                    <dt>Quote total</dt>
-                    <dd>
-                      {q.priceCents === null
-                        ? "—"
-                        : money(q.priceCents * q.quantity)}
-                    </dd>
-                  </dl>
-                  {q.clarification && (
-                    <button
-                      className="textlink"
-                      onClick={() => showDraft(q.clarification!)}
-                    >
-                      View clarification draft
-                    </button>
-                  )}
                 </article>
               </aside>
             </div>
