@@ -1,5 +1,5 @@
 import { headers } from "next/headers";
-import { modelServer } from "@/lib/model-server";
+import { modelLabel, modelServer } from "@/lib/model-server";
 import { quotes, records } from "@/lib/store";
 import { account, outlookConfigured } from "@/lib/outlook";
 import { WorkspaceView } from "@/components/workspace";
@@ -14,6 +14,7 @@ export default async function Home() {
         quotes: quotes(),
         records: records(),
         ai: Boolean(modelServer()),
+        modelLabel: modelLabel(),
         outlook: outlookConfigured(),
         account: Boolean(await account()),
       }}

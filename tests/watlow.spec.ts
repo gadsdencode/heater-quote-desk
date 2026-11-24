@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { PDFDocument } from "pdf-lib";
 import type { Workspace } from "../lib/client";
 import type { Quote } from "../lib/domain";
+
 test("Outlook sample to approved PDF draft, with clarification and explicit price review", async ({
   page,
   request,
@@ -14,14 +15,12 @@ test("Outlook sample to approved PDF draft, with clarification and explicit pric
   await expect(
     page.getByRole("heading", { name: "Molding press heaters" }),
   ).toBeVisible();
-  await expect(
-    page.getByText("Pending identification", { exact: true }),
-  ).toBeVisible();
-  await expect(page.getByText("G4A87-L12", { exact: true })).toBeVisible();
-  await expect(page.getByText("G6A92-L12", { exact: true })).toBeVisible();
-  await page
+  await expect(page.locator(".state-chip")).toHaveText("Pending identification");
+  const sidebar = page.getByRole("complementary", { name: "Quote context" });
+  await expect(sidebar.getByText("G4A87-L12", { exact: true })).toBeVisible();
+  await expect(sidebar.getByText("G6A92-L12", { exact: true })).toBeVisible();
+  await sidebar
     .getByRole("button", { name: "Review", exact: true })
-    .first()
     .click();
   await expect(
     page.getByRole("button", { name: "Confirm G6A92-L12" }),
@@ -45,12 +44,9 @@ test("Outlook sample to approved PDF draft, with clarification and explicit pric
     "It was the 6-inch heater",
   );
   await page.getByRole("button", { name: "Close dialog" }).click();
-  await page
-    .getByRole("button", { name: "Ask copilot about this quote" })
-    .click();
   const conversation = page.getByRole("region", { name: "Quote conversation" });
   await conversation
-    .getByText("Review the customer’s choice", { exact: true })
+    .getByRole("button", { name: "Review the customer’s choice", exact: true })
     .click();
   await expect(
     conversation.getByRole("button", { name: "Confirm this part" }),
@@ -92,9 +88,10 @@ test("Outlook sample to approved PDF draft, with clarification and explicit pric
   await writeFile(info.outputPath("approved-quote.pdf"), bytes);
   await page.reload();
   await expect(
-    page.getByRole("button", { name: "View prepared draft" }),
+    page.getByRole("button", { name: "View prepared draft" }).first(),
   ).toBeVisible();
 });
+
 test("server enforces match, cost, approval and stale-update rules", async ({
   request,
 }) => {
@@ -120,6 +117,7 @@ test("server enforces match, cost, approval and stale-update rules", async ({
   const s: Workspace = await (await request.get("/api/desk")).json();
   expect(s.quotes.find((q) => q.id === quote.id)?.priceCents).toBeNull();
 });
+
 test("phone intake and source-backed catalog lookup", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "New quote" }).click();
@@ -150,6 +148,7 @@ test("phone intake and source-backed catalog lookup", async ({ page }) => {
     page.getByRole("link", { name: /Watlow catalog · p. 37/ }).first(),
   ).toBeVisible();
 });
+
 test("CopilotKit runtime discovers the default quote agent", async ({
   request,
 }) => {
@@ -157,6 +156,7 @@ test("CopilotKit runtime discovers the default quote agent", async ({
   expect(res.status()).toBe(200);
   expect(await res.text()).toContain("default");
 });
+
 test("a shared 240 V reply stays pending until the 6-inch heater is named", async ({
   page,
   request,
@@ -196,10 +196,15 @@ test("a shared 240 V reply stays pending until the 6-inch heater is named", asyn
     expect((await denied.json()).error).toContain("ambiguous");
   }
   await page.goto("/");
-  await expect(page.getByText("Yes, 240 V", { exact: true })).toBeVisible();
-  await expect(page.locator(".status")).toContainText("Pending identification");
-  await expect(page.getByRole("heading", { name: "Quote line" })).toHaveCount(0);
-  await page.getByRole("button", { name: "Review matching parts" }).click();
+  const sidebar = page.getByRole("complementary", { name: "Quote context" });
+  await expect(sidebar.getByText("Yes, 240 V", { exact: true })).toBeVisible();
+  await expect(page.locator(".state-chip")).toHaveText(
+    "Pending identification",
+  );
+  await expect(page.getByRole("heading", { name: "Quote line" })).toHaveCount(
+    0,
+  );
+  await sidebar.getByRole("button", { name: "Review", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Confirm G4A87-L12" }),
   ).toBeDisabled();
@@ -207,44 +212,164 @@ test("a shared 240 V reply stays pending until the 6-inch heater is named", asyn
     page.getByRole("button", { name: "Confirm G6A92-L12" }),
   ).toBeDisabled();
   await page.getByRole("button", { name: "Close dialog" }).click();
-  await page
-    .getByRole("button", { name: "Ask copilot about this quote" })
-    .click();
   const pendingChat = page.getByRole("region", { name: "Quote conversation" });
   await expect(
-    pendingChat.getByText("Compare the matches", { exact: true }),
+    pendingChat.getByRole("button", {
+      name: "Compare the matches",
+      exact: true,
+    }),
   ).toBeVisible();
   await expect(
-    pendingChat.getByText("Review the customer’s choice", { exact: true }),
+    pendingChat.getByRole("button", {
+      name: "Review the customer’s choice",
+      exact: true,
+    }),
   ).toHaveCount(0);
 
-  const selected = await reply(await clarifiedSample(), "the 6-inch one");
+  const selected = await reply(
+    await clarifiedSample(),
+    "It was the 6-inch heater",
+  );
   expect(selected.confirmed).toBeNull();
   await page.goto("/");
-  await expect(page.getByText("the 6-inch one", { exact: true })).toBeVisible();
-  await page
-    .getByRole("button", { name: "Ask copilot about this quote" })
-    .click();
+  await expect(
+    page
+      .getByRole("complementary", { name: "Quote context" })
+      .getByText("It was the 6-inch heater", { exact: true }),
+  ).toBeVisible();
   const conversation = page.getByRole("region", { name: "Quote conversation" });
   await conversation
-    .getByText("Review the customer’s choice", { exact: true })
+    .getByRole("button", { name: "Review the customer’s choice", exact: true })
     .click();
-  await expect(conversation.getByText("G6A92-L12", { exact: true })).toBeVisible({
+  const reviewTurn = conversation
+    .locator('[data-role="assistant-turn"]')
+    .last();
+  await expect(reviewTurn.getByText("G6A92-L12", { exact: true })).toBeVisible({
     timeout: 30000,
   });
   await expect(
-    conversation.getByRole("link", { name: "NLM-1086" }),
+    reviewTurn.getByRole("link", { name: "NLM-1086" }),
   ).toBeVisible();
   await expect(
-    conversation.getByRole("button", { name: "Confirm this part" }),
+    reviewTurn.getByRole("button", { name: "Confirm this part" }),
   ).toBeEnabled();
-  await expect(page.getByRole("heading", { name: "Quote line" })).toHaveCount(0);
-  await conversation.getByRole("button", { name: "Confirm this part" }).click();
+  await expect(page.getByRole("heading", { name: "Quote line" })).toHaveCount(
+    0,
+  );
+  await reviewTurn.getByRole("button", { name: "Confirm this part" }).click();
   await expect(page.locator(".lineitem")).toContainText("G6A92-L12");
   await expect(page.locator(".lineitem")).toContainText("Qty 2");
   await expect(page.locator(".lineitem")).toContainText("Unit price —");
-  await expect(page.getByText("$180.00")).toBeVisible();
+  await expect(
+    page
+      .getByRole("complementary", { name: "Quote context" })
+      .getByText("$180.00"),
+  ).toBeVisible();
   await expect(page.getByRole("button", { name: "Approve quote" })).toHaveCount(
     0,
   );
+});
+
+test("context stays visible across desktop and mobile, and quote switching isolates state", async ({
+  page,
+  request,
+}) => {
+  await request.post("/api/desk", { data: { action: "sample" } });
+  await request.post("/api/desk", {
+    data: {
+      action: "create",
+      channel: "Phone",
+      title: "Extruder zone heater",
+      customer: "Acme Thermal",
+      email: "ops@acme.example",
+      notes: "Need one Watlow FIREROD G4A87-L12 for extruder zone 2.",
+      quantity: 1,
+      files: [],
+    },
+  });
+
+  // Desktop: open Northline first, generate an assistant turn, verify sidebar stays visible on scroll & minimize.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Quote queue", exact: true }).click();
+  await page
+    .getByRole("button", { name: /Molding press heaters/ })
+    .first()
+    .click();
+
+  const sidebar = page.getByRole("complementary", { name: "Quote context" });
+  const chat = page.getByRole("region", { name: "Quote conversation" });
+  await expect(sidebar.locator('img[src="/samples/cartridge-heater.png"]')).toBeVisible();
+  await chat
+    .getByRole("button", { name: "Compare the matches", exact: true })
+    .click();
+  await expect(
+    chat.locator('[data-role="assistant-turn"] a.source-plate').first(),
+  ).toBeVisible({ timeout: 30000 });
+
+  // Scroll transcript and confirm desktop sidebar stays in viewport.
+  await page.locator(".studio-log").evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await expect(sidebar).toBeInViewport();
+  await expect(sidebar.getByText("Northline Molding")).toBeInViewport();
+
+  // Minimizing chat keeps quote context visible.
+  await page.getByRole("button", { name: "Minimize conversation" }).click();
+  await expect(sidebar).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Resume conversation" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Resume conversation" }).click();
+
+  // Switch to the phone call-in quote (no photo, catalog match only) and verify full isolation.
+  await page.getByRole("button", { name: "Quote queue", exact: true }).click();
+  await page.getByRole("button", { name: /Extruder zone heater/ }).click();
+  await expect(
+    sidebar.getByRole("heading", { name: "Extruder zone heater" }),
+  ).toBeVisible();
+  await expect(sidebar.getByText("Acme Thermal")).toBeVisible();
+  await expect(
+    sidebar.getByRole("link", { name: /Watlow catalog · p\. 37/ }),
+  ).toBeVisible();
+  await expect(
+    sidebar.locator('img[src="/samples/cartridge-heater.png"]'),
+  ).toHaveCount(0);
+  await expect(sidebar.getByText("NLM-1041")).toHaveCount(0);
+  await expect(sidebar.getByText("NLM-1086")).toHaveCount(0);
+  await expect(chat.locator('[data-role="assistant-turn"]')).toHaveCount(0);
+
+  // Mobile phone width: compact green context strip stays visible above scrolling transcript,
+  // Details opens the active quote, minimizing keeps context strip visible, and focus returns on Escape.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const strip = page.getByRole("complementary", {
+    name: "Quote context summary",
+  });
+  await expect(strip).toBeVisible();
+  await expect(strip).toContainText("Extruder zone heater");
+  await expect(strip).toContainText("Acme Thermal");
+  await expect(strip).toContainText("Qty 1");
+
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth,
+  );
+  expect(overflow).toBe(false);
+
+  // Minimize on phone -> context strip stays visible.
+  await page.getByRole("button", { name: "Minimize conversation" }).click();
+  await expect(strip).toBeVisible();
+  await page.getByRole("button", { name: "Resume conversation" }).click();
+
+  // Details opens the correct active quote (Acme Thermal, not Northline), and Escape restores focus.
+  const detailsBtn = page.getByRole("button", { name: "Open quote context" });
+  await detailsBtn.click();
+  const dialog = page.getByRole("dialog", { name: "Quote context" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("Extruder zone heater");
+  await expect(dialog).toContainText("Acme Thermal");
+  await expect(dialog).toContainText("Watlow catalog · p. 37");
+  await expect(dialog).not.toContainText("Northline Molding");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(detailsBtn).toBeFocused();
 });
