@@ -34,6 +34,11 @@ export type Draft = {
   url: string | null;
   sample: boolean;
 };
+export type Reply = {
+  id: string;
+  text: string;
+  authoredText?: string;
+};
 export type Quote = {
   id: string;
   seq: number;
@@ -51,7 +56,7 @@ export type Quote = {
   sourceId?: string;
   conversationId?: string;
   mailbox?: string;
-  replies: { id: string; text: string }[];
+  replies: Reply[];
   confirmed: Match | null;
   costCents: number | null;
   priceCents: number | null;
@@ -60,6 +65,13 @@ export type Quote = {
   clarification: Draft | null;
   delivery: Draft | null;
 };
+export type ConfirmationDecision = {
+  needsClarification: boolean;
+  resolvedPart: string | null;
+  eligibleMatchIds: string[];
+  reason: string | null;
+};
+
 export const money = (cents: number) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
     cents / 100,
@@ -122,15 +134,85 @@ const normalize = (s: string) =>
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
+
+const HEADER_FIELD_LINE = /^\s*(?:Sent|Date|To|Cc|Subject):\s+/i;
+
+function isQuoteSeparator(lines: string[], index: number): boolean {
+  const line = lines[index] ?? "";
+  if (/^\s*On\s+.{4,240}\bwrote:\s*$/i.test(line)) return true;
+  if (
+    /^\s*On\s+.{4,200}$/i.test(line) &&
+    index + 1 < lines.length &&
+    /\bwrote:\s*$/i.test(lines[index + 1])
+  ) {
+    return true;
+  }
+  if (/^\s*-{2,}\s*(?:Original|Forwarded)\s+Message\s*-{2,}\s*$/i.test(line))
+    return true;
+  if (/^\s*Begin\s+forwarded\s+message:\s*$/i.test(line)) return true;
+  if (/^\s*_{5,}\s*$/.test(line)) return true;
+  if (/^\s*From:\s+\S/i.test(line)) {
+    for (let j = index + 1; j <= Math.min(lines.length - 1, index + 4); j++) {
+      if (HEADER_FIELD_LINE.test(lines[j])) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Conservatively strips recognizable email-quoted thread history from a raw
+ * message body when Graph `uniqueBody` is unavailable. Unmarked inline text is
+ * preserved verbatim so ambiguous replies stay pending rather than guessing.
+ */
+export function stripQuotedHistory(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  let cut = lines.length;
+  for (let i = 0; i < lines.length; i++) {
+    if (isQuoteSeparator(lines, i)) {
+      cut = i;
+      break;
+    }
+  }
+  const authored = lines
+    .slice(0, cut)
+    .filter((line) => !/^\s*>/.test(line))
+    .join("\n")
+    .trim();
+  return authored;
+}
+
+/**
+ * Returns the customer-authored portion of a reply for evidence evaluation.
+ * Prefers Microsoft Graph `uniqueBody` (`authoredText`) when present, and falls
+ * back to conservative quoted-history stripping for legacy `{id, text}` or
+ * phone replies.
+ */
+export function authoredReplyText(reply: Reply): string {
+  if (typeof reply.authoredText === "string" && reply.authoredText.trim()) {
+    return stripQuotedHistory(reply.authoredText);
+  }
+  return stripQuotedHistory(reply.text);
+}
+
 export function matchesFor(
   q: Quote,
   history: RecordItem[],
   query = "",
 ): Match[] {
-  const source = normalize(
-    query ||
-      [q.notes, q.evidence, q.title, ...q.replies.map((r) => r.text)].join(" "),
+  const intakeSource = normalize(
+    query || [q.notes, q.evidence, q.title].filter(Boolean).join(" "),
   );
+  const authoredRepliesSource = query
+    ? ""
+    : normalize(
+        q.replies
+          .map(authoredReplyText)
+          .filter(Boolean)
+          .join(" "),
+      );
+  const source = [intakeSource, authoredRepliesSource]
+    .filter(Boolean)
+    .join(" ");
   const terms = source.split(" ").filter((w) => w.length > 2);
   const records = history
     .filter(
@@ -187,12 +269,31 @@ export function matchesFor(
   const historyMatches = known.filter(
     (r, i) => known.findIndex((m) => m.part === r.part) === i,
   );
-  const exact = [...historyMatches, ...fallback].filter((m) =>
-    source.includes(normalize(m.part)),
+  // Explicit search query narrows to exact part matches directly.
+  if (query) {
+    const queryExact = [...historyMatches, ...fallback].filter((m) =>
+      intakeSource.includes(normalize(m.part)),
+    );
+    if (queryExact.length) return queryExact;
+    return historyMatches.length ? historyMatches : fallback;
+  }
+  // Keep all matching prior customer orders visible so the owner can inspect
+  // every original order, even after a reply names a specific part number.
+  if (historyMatches.length) {
+    const extraNamedCatalog = fallback.filter((m) =>
+      source.includes(normalize(m.part)),
+    );
+    return [...historyMatches, ...extraNamedCatalog];
+  }
+  // Without prior customer orders, an exact part number in intake/evidence
+  // resolves directly to that catalog candidate (never narrowed by quoted text).
+  const intakeExact = fallback.filter((m) =>
+    intakeSource.includes(normalize(m.part)),
   );
-  if (exact.length) return exact;
-  return historyMatches.length ? historyMatches : fallback;
+  if (intakeExact.length) return intakeExact;
+  return fallback;
 }
+
 function partsIdentifiedBy(text: string, matches: Match[]) {
   const lower = text.toLowerCase();
   const named = matches
@@ -205,41 +306,133 @@ function partsIdentifiedBy(text: string, matches: Match[]) {
     byLength.set(length, [...(byLength.get(length) ?? []), m.part]);
   }
   const mentioned = [
-    ...lower.matchAll(/\b(\d+(?:\.\d+)?)\s*-?\s*(?:inch(?:es)?|in\s+long)\b/gi),
+    ...lower.matchAll(
+      /\b(\d+(?:\.\d+)?)(?:\s*-?\s*(?:inch(?:es)?|in\.?\s+long)|-in\b|\s*(?:"|”|″))/gi,
+    ),
   ].flatMap((hit) => byLength.get(hit[1]) ?? []);
   return [...new Set([...named, ...mentioned])];
 }
+
+const UNCERTAINTY_OR_WITHDRAWAL =
+  /\b(?:not\s+sure|unsure|uncertain|don['’]t\s+know|do\s+not\s+know|no\s+idea|can['’]t\s+(?:tell|confirm|remember|say)|cannot\s+(?:tell|confirm|remember|say)|need\s+to\s+(?:check|measure|verify|confirm)|let\s+me\s+(?:check|measure|verify|confirm)|have\s+to\s+(?:check|measure|verify)|never\s*mind|disregard|scratch\s+that|hold\s+off|wait\s+until\s+i\s+check)\b/i;
+
+const NEGATED_SINGLE_CHOICE =
+  /\b(?:not|wasn['’]t|isn['’]t|aren['’]t|wrong|exclude|skip)\s+(?:the\s+)?(?:\d+(?:\.\d+)?\s*-?\s*(?:inch(?:es)?|in\b)|[a-z0-9-]{4,})\b/i;
+
+function isUncertaintyOrWithdrawal(text: string): boolean {
+  return UNCERTAINTY_OR_WITHDRAWAL.test(text);
+}
+
+/**
+ * Single authoritative domain decision for which candidate, if any, the owner
+ * may confirm. Shared by the API, manual review dialog, Copilot approval card,
+ * and suggestions so every surface agrees.
+ */
+export function confirmationDecision(
+  q: Quote,
+  matches: Match[],
+): ConfirmationDecision {
+  const parts = [...new Set(matches.map((m) => m.part))];
+  if (parts.length === 0) {
+    return {
+      needsClarification: false,
+      resolvedPart: null,
+      eligibleMatchIds: [],
+      reason: "No source-backed candidate matches this quote.",
+    };
+  }
+  if (q.clarification && !q.replies.length) {
+    return {
+      needsClarification: parts.length > 1,
+      resolvedPart: null,
+      eligibleMatchIds: [],
+      reason: "Record the customer’s reply first.",
+    };
+  }
+
+  let resolved: string | null = null;
+  let withdrawn = false;
+
+  if (parts.length === 1) {
+    resolved = parts[0];
+  } else {
+    const intake = [q.notes, q.evidence].filter(Boolean).join("\n");
+    const intakeLower = intake.toLowerCase();
+    const intakeNamed = parts.filter((part) =>
+      intakeLower.includes(part.toLowerCase()),
+    );
+    if (intakeNamed.length === 1) {
+      resolved = intakeNamed[0];
+    }
+  }
+
+  // Evaluate replies chronologically using only the customer's authored text:
+  // - Later explicit choices override earlier choices or tentative intake notes.
+  // - Ambiguous replies mentioning multiple parts or withdrawals reopen ambiguity.
+  // - Neutral acknowledgments ("Thanks") or shared specs ("Yes, 240 V") keep state.
+  for (const reply of q.replies) {
+    const authored = authoredReplyText(reply);
+    if (!authored) continue;
+    const identified = partsIdentifiedBy(authored, matches);
+    if (isUncertaintyOrWithdrawal(authored)) {
+      resolved = null;
+      withdrawn = true;
+      continue;
+    }
+    if (identified.length > 1) {
+      resolved = null;
+      withdrawn = true;
+      continue;
+    }
+    if (identified.length === 1) {
+      if (NEGATED_SINGLE_CHOICE.test(authored)) {
+        resolved = null;
+        withdrawn = true;
+        continue;
+      }
+      resolved = identified[0];
+      withdrawn = false;
+    }
+  }
+
+  if (resolved) {
+    const eligibleMatchIds = matches
+      .filter((m) => m.part === resolved)
+      .map((m) => m.id);
+    if (eligibleMatchIds.length > 0) {
+      return {
+        needsClarification: false,
+        resolvedPart: resolved,
+        eligibleMatchIds,
+        reason: null,
+      };
+    }
+  }
+
+  return {
+    needsClarification: parts.length > 1 || withdrawn,
+    resolvedPart: null,
+    eligibleMatchIds: [],
+    reason: "Resolve the ambiguous match with the customer first.",
+  };
+}
+
+export function canConfirmMatch(
+  q: Quote,
+  matches: Match[],
+  matchId: string,
+): boolean {
+  return confirmationDecision(q, matches).eligibleMatchIds.includes(matchId);
+}
+
 export function resolvedPartFor(q: Quote, matches: Match[]) {
-  const parts = [...new Set(matches.map((m) => m.part))];
-  if (parts.length === 1) return parts[0];
-  if (parts.length < 2) return null;
-  const intake = [q.notes, q.evidence].join(" ").toLowerCase();
-  const intakeNamed = parts.filter((part) =>
-    intake.includes(part.toLowerCase()),
-  );
-  if (intakeNamed.length === 1) return intakeNamed[0];
-  if (!q.replies.length) return null;
-  const identified = partsIdentifiedBy(
-    q.replies.map((reply) => reply.text).join("\n"),
-    matches,
-  );
-  return identified.length === 1 ? identified[0] : null;
+  return confirmationDecision(q, matches).resolvedPart;
 }
+
 export function needsClarification(q: Quote, matches: Match[]) {
-  const parts = [...new Set(matches.map((m) => m.part))];
-  if (parts.length < 2) return false;
-  const intake = [q.notes, q.evidence].join(" ").toLowerCase();
-  if (parts.some((part) => intake.includes(part.toLowerCase()))) return false;
-  // A reply counts only when it names one part or one candidate length.
-  // "Yes, 240 V" matches both heaters, so the quote stays pending.
-  if (!q.replies.length) return true;
-  return (
-    partsIdentifiedBy(
-      q.replies.map((reply) => reply.text).join("\n"),
-      matches,
-    ).length !== 1
-  );
+  return confirmationDecision(q, matches).needsClarification;
 }
+
 export function clarificationText(q: Quote, matches: Match[]) {
   const lengths = [
     ...new Set(

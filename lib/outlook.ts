@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { cookies } from "next/headers";
 import { Problem, getDraft, saveFile, setDraft } from "./store";
 import { quoteNo, type Draft, type Quote } from "./domain";
+import { fetchThreadReplies } from "./outlook-replies";
 
 const scopes = ["Mail.ReadWrite"];
 const appOrigin = () =>
@@ -167,29 +168,7 @@ export async function readMail(id: string) {
 export async function threadReplies(q: Quote) {
   if (q.mailbox !== (await account()))
     throw new Problem("Reconnect the mailbox used for this quote.", 403);
-  const original = await graph(
-    "messages/" + encodeURIComponent(q.sourceId!) + "?$select=receivedDateTime",
-  );
-  const filter =
-    "conversationId eq '" +
-    String(q.conversationId).replaceAll("'", "''") +
-    "'";
-  const msgs = (
-    await graph(
-      "messages?$top=100&$filter=" +
-        encodeURIComponent(filter) +
-        "&$select=id,from,body,receivedDateTime,isDraft",
-    )
-  ).value as Mail[];
-  return msgs
-    .filter(
-      (m) =>
-        m.id !== q.sourceId &&
-        m.receivedDateTime > original.receivedDateTime &&
-        m.from?.emailAddress.address.toLowerCase() === q.email.toLowerCase(),
-    )
-    .sort((a, b) => a.receivedDateTime.localeCompare(b.receivedDateTime))
-    .map((m) => ({ id: m.id, text: m.body.content.slice(0, 16000) }));
+  return fetchThreadReplies(q, (path) => graph(path));
 }
 const draftProperty =
   "String {6A2E37A8-95C1-4F01-AB02-088D6F600642} Name QuoteDeskDraft";

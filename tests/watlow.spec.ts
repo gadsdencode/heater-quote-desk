@@ -2,7 +2,12 @@ import { test, expect } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import { PDFDocument } from "pdf-lib";
 import type { Workspace } from "../lib/client";
-import type { Quote } from "../lib/domain";
+import {
+  confirmationDecision,
+  matchesFor,
+  type Quote,
+} from "../lib/domain";
+import { fetchThreadReplies } from "../lib/outlook-replies";
 
 test("Outlook sample to approved PDF draft, with clarification and explicit price review", async ({
   page,
@@ -231,12 +236,56 @@ test("a shared 240 V reply stays pending until the 6-inch heater is named", asyn
     "It was the 6-inch heater",
   );
   expect(selected.confirmed).toBeNull();
+
+  // Direct API request to confirm the wrong candidate (G4A87-L12) with the
+  // latest revision must return 409 and leave the quote and revision untouched.
+  const wrongConfirm = await request.post("/api/desk", {
+    data: {
+      id: selected.id,
+      rev: selected.rev,
+      action: "confirm",
+      match: "history-NLM-1041",
+    },
+  });
+  expect(wrongConfirm.status()).toBe(409);
+  const wrongPayload = await wrongConfirm.json();
+  expect(wrongPayload.error).toContain("G6A92-L12");
+  expect(wrongPayload.error).toContain("G4A87-L12");
+  const reloaded: Workspace = await (await request.get("/api/desk")).json();
+  const unchanged = reloaded.quotes.find((q) => q.id === selected.id)!;
+  expect(unchanged.rev).toBe(selected.rev);
+  expect(unchanged.confirmed).toBeNull();
+  expect(unchanged.priceCents).toBeNull();
+
+  // Manual source review shows both original orders, disables G4A87-L12, and
+  // enables only G6A92-L12.
   await page.goto("/");
   await expect(
     page
       .getByRole("complementary", { name: "Quote context" })
       .getByText("It was the 6-inch heater", { exact: true }),
   ).toBeVisible();
+  await page
+    .getByRole("complementary", { name: "Quote context" })
+    .getByRole("button", { name: "Review", exact: true })
+    .click();
+  const reviewDialog = page.getByRole("dialog", {
+    name: "Review product matches",
+  });
+  await expect(
+    reviewDialog.getByRole("link", { name: /NLM-1041/ }),
+  ).toHaveAttribute("href", "/samples/NLM-1041.pdf");
+  await expect(
+    reviewDialog.getByRole("link", { name: /NLM-1086/ }),
+  ).toHaveAttribute("href", "/samples/NLM-1086.pdf");
+  await expect(
+    reviewDialog.getByRole("button", { name: "Confirm G4A87-L12" }),
+  ).toBeDisabled();
+  await expect(
+    reviewDialog.getByRole("button", { name: "Confirm G6A92-L12" }),
+  ).toBeEnabled();
+  await page.getByRole("button", { name: "Close dialog" }).click();
+
   const conversation = page.getByRole("region", { name: "Quote conversation" });
   await conversation
     .getByRole("button", { name: "Review the customer’s choice", exact: true })
@@ -268,6 +317,476 @@ test("a shared 240 V reply stays pending until the 6-inch heater is named", asyn
   await expect(page.getByRole("button", { name: "Approve quote" })).toHaveCount(
     0,
   );
+});
+
+test("later corrections override earlier replies for both lengths and explicit part numbers", async ({
+  page,
+  request,
+}) => {
+  async function clarifiedSample() {
+    const created: Quote = await (
+      await request.post("/api/desk", { data: { action: "sample" } })
+    ).json();
+    const saved = await request.post("/api/desk", {
+      data: { id: created.id, rev: created.rev, action: "clarify" },
+    });
+    expect(saved.ok()).toBeTruthy();
+    return (await saved.json()) as Quote;
+  }
+  async function sendReply(quote: Quote, text: string) {
+    const res = await request.post("/api/desk", {
+      data: { id: quote.id, rev: quote.rev, action: "reply", text },
+    });
+    expect(res.ok()).toBeTruthy();
+    return (await res.json()) as Quote;
+  }
+
+  for (const [firstReply, correctionReply] of [
+    ["The 4-inch heater", "Correction, the 6-inch heater"],
+    ["G4A87-L12", "Correction, G6A92-L12"],
+  ] as const) {
+    let q = await clarifiedSample();
+    q = await sendReply(q, firstReply);
+    q = await sendReply(q, correctionReply);
+    expect(q.confirmed).toBeNull();
+
+    // Wrong candidate must be rejected with 409 without mutating rev.
+    const denied = await request.post("/api/desk", {
+      data: {
+        id: q.id,
+        rev: q.rev,
+        action: "confirm",
+        match: "history-NLM-1041",
+      },
+    });
+    expect(denied.status()).toBe(409);
+    const desk: Workspace = await (await request.get("/api/desk")).json();
+    const fresh = desk.quotes.find((v) => v.id === q.id)!;
+    expect(fresh.rev).toBe(q.rev);
+    expect(fresh.confirmed).toBeNull();
+
+    // Manual source review keeps both original orders inspectable and enables only G6A92-L12.
+    await page.goto("/");
+    await page
+      .getByRole("complementary", { name: "Quote context" })
+      .getByRole("button", { name: "Review", exact: true })
+      .click();
+    const dialog = page.getByRole("dialog", { name: "Review product matches" });
+    await expect(dialog).toContainText(firstReply);
+    await expect(dialog).toContainText(correctionReply);
+    await expect(
+      dialog.getByRole("link", { name: /NLM-1041/ }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByRole("link", { name: /NLM-1086/ }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: "Confirm G4A87-L12" }),
+    ).toBeDisabled();
+    await expect(
+      dialog.getByRole("button", { name: "Confirm G6A92-L12" }),
+    ).toBeEnabled();
+    await dialog.getByRole("button", { name: "Confirm G6A92-L12" }).click();
+    await expect(page.locator(".lineitem")).toContainText("G6A92-L12");
+    await expect(page.locator(".lineitem")).toContainText("Qty 2");
+    await expect(page.locator(".lineitem")).toContainText("Unit price —");
+  }
+
+  // Phone intake with no prior customer orders uses the exact same resolution rules,
+  // including a later explicit correction overriding an earlier reply or tentative intake.
+  const phoneQuote: Quote = await (
+    await request.post("/api/desk", {
+      data: {
+        action: "create",
+        channel: "Phone",
+        title: "Press 3 heaters",
+        customer: "Acme Plastics",
+        email: "buyer@acmeplastics.example",
+        notes: "Need two 240V Watlow cartridge heaters for press 3.",
+        quantity: 2,
+        files: [],
+      },
+    })
+  ).json();
+  const phoneDesk: Workspace = await (await request.get("/api/desk")).json();
+  const phoneWithCorrection: Quote = {
+    ...phoneQuote,
+    replies: [
+      { id: "p1", text: "The 4-inch heater" },
+      { id: "p2", text: "Correction, the 6-inch heater" },
+    ],
+  };
+  const phoneMatches = matchesFor(phoneWithCorrection, phoneDesk.records);
+  expect(phoneMatches.map((m) => m.part).sort()).toEqual([
+    "G4A87-L12",
+    "G6A92-L12",
+  ]);
+  const phoneDecision = confirmationDecision(phoneWithCorrection, phoneMatches);
+  expect(phoneDecision.needsClarification).toBe(false);
+  expect(phoneDecision.resolvedPart).toBe("G6A92-L12");
+  expect(phoneDecision.eligibleMatchIds).toEqual(["catalog-G6A92-L12"]);
+
+  // A tentative intake mention of G4A87-L12 is overridden by a later correction to G6A92-L12.
+  const tentativeNorthline: Quote = {
+    ...phoneDesk.quotes.find((v) => v.sample)!,
+    notes: "I think we bought G4A87-L12 for the molding press last year.",
+    replies: [{ id: "r-corr", text: "Correction, it was the 6-inch heater" }],
+  };
+  const tentativeMatches = matchesFor(tentativeNorthline, phoneDesk.records);
+  expect(tentativeMatches.map((m) => m.part).sort()).toEqual([
+    "G4A87-L12",
+    "G6A92-L12",
+  ]);
+  const tentativeDecision = confirmationDecision(
+    tentativeNorthline,
+    tentativeMatches,
+  );
+  expect(tentativeDecision.resolvedPart).toBe("G6A92-L12");
+  expect(tentativeDecision.eligibleMatchIds).toEqual(["history-NLM-1086"]);
+});
+
+test("Graph uniqueBody, quoted-text fallbacks, acknowledgments, withdrawals, and legacy replies", async ({
+  page,
+  request,
+}) => {
+  async function clarifiedSample() {
+    const created: Quote = await (
+      await request.post("/api/desk", { data: { action: "sample" } })
+    ).json();
+    const saved = await request.post("/api/desk", {
+      data: { id: created.id, rev: created.rev, action: "clarify" },
+    });
+    expect(saved.ok()).toBeTruthy();
+    return (await saved.json()) as Quote;
+  }
+
+  // 1. Mocked Microsoft Graph threadReplies: requests uniqueBody, preserves
+  //    chronological ordering, filters out sender/timestamp/draft noise, retains
+  //    full body, and uses authored uniqueBody for resolution.
+  const fullBodyWithQuote =
+    "The 6-inch one.\n\nOn Tue, Nov 24, 2026, Heaters & Controls Company wrote:\n> Was it the 4-inch or the 6-inch heater?";
+  const requestedPaths: string[] = [];
+  const mockedReplies = await fetchThreadReplies(
+    {
+      sourceId: "orig-1",
+      conversationId: "conv-1",
+      email: "purchasing@northline.example",
+    },
+    async (path) => {
+      requestedPaths.push(path);
+      if (path.startsWith("messages/orig-1")) {
+        return { receivedDateTime: "2026-11-24T10:00:00Z" };
+      }
+      return {
+        value: [
+          {
+            id: "orig-1",
+            receivedDateTime: "2026-11-24T10:00:00Z",
+            from: {
+              emailAddress: { address: "purchasing@northline.example" },
+            },
+            body: { content: "Original request" },
+          },
+          {
+            id: "our-clarification",
+            receivedDateTime: "2026-11-24T10:05:00Z",
+            from: { emailAddress: { address: "sales@heaters.example" } },
+            body: { content: "Was it the 4-inch or the 6-inch heater?" },
+          },
+          {
+            id: "reply-later-ack",
+            receivedDateTime: "2026-11-24T10:20:00Z",
+            from: {
+              emailAddress: { address: "purchasing@northline.example" },
+            },
+            body: { content: "Thanks" },
+            uniqueBody: { content: "Thanks" },
+          },
+          {
+            id: "reply-choice",
+            receivedDateTime: "2026-11-24T10:15:00Z",
+            from: {
+              emailAddress: { address: "purchasing@northline.example" },
+            },
+            body: { content: fullBodyWithQuote },
+            uniqueBody: { content: "The 6-inch one" },
+          },
+          {
+            id: "draft-ignore",
+            isDraft: true,
+            receivedDateTime: "2026-11-24T10:25:00Z",
+            from: {
+              emailAddress: { address: "purchasing@northline.example" },
+            },
+            body: { content: "4-inch draft" },
+          },
+        ],
+      };
+    },
+  );
+  expect(requestedPaths.some((p) => p.includes("uniqueBody"))).toBe(true);
+  expect(mockedReplies).toHaveLength(2);
+  expect(mockedReplies[0].id).toBe("reply-choice");
+  expect(mockedReplies[0].text).toBe(fullBodyWithQuote);
+  expect(mockedReplies[0].authoredText).toBe("The 6-inch one");
+  expect(mockedReplies[1].id).toBe("reply-later-ack");
+
+  // Push the mocked Graph reply + later "Thanks" acknowledgment through the real API & UI.
+  let graphQuote = await clarifiedSample();
+  graphQuote = await (
+    await request.post("/api/desk", {
+      data: {
+        id: graphQuote.id,
+        rev: graphQuote.rev,
+        action: "reply",
+        text: mockedReplies[0].text,
+        authoredText: mockedReplies[0].authoredText,
+      },
+    })
+  ).json();
+  graphQuote = await (
+    await request.post("/api/desk", {
+      data: {
+        id: graphQuote.id,
+        rev: graphQuote.rev,
+        action: "reply",
+        text: mockedReplies[1].text,
+        authoredText: mockedReplies[1].authoredText,
+      },
+    })
+  ).json();
+
+  // Wrong part is rejected with 409; full original body is preserved for owner inspection.
+  expect(
+    (
+      await request.post("/api/desk", {
+        data: {
+          id: graphQuote.id,
+          rev: graphQuote.rev,
+          action: "confirm",
+          match: "history-NLM-1041",
+        },
+      })
+    ).status(),
+  ).toBe(409);
+
+  await page.goto("/");
+  await page
+    .getByRole("complementary", { name: "Quote context" })
+    .getByRole("button", { name: "Customer request" })
+    .click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "Was it the 4-inch or the 6-inch heater?",
+  );
+  await page.getByRole("button", { name: "Close dialog" }).click();
+
+  await page
+    .getByRole("complementary", { name: "Quote context" })
+    .getByRole("button", { name: "Review", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Confirm G4A87-L12" }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Confirm G6A92-L12" }),
+  ).toBeEnabled();
+  await page.getByRole("button", { name: "Confirm G6A92-L12" }).click();
+  await expect(page.locator(".lineitem")).toContainText("G6A92-L12");
+
+  // 2. Recognizable quoted-text fallback when uniqueBody is absent (legacy {id, text}).
+  let fallbackQuote = await clarifiedSample();
+  fallbackQuote = await (
+    await request.post("/api/desk", {
+      data: {
+        id: fallbackQuote.id,
+        rev: fallbackQuote.rev,
+        action: "reply",
+        text: fullBodyWithQuote,
+      },
+    })
+  ).json();
+  expect(
+    (
+      await request.post("/api/desk", {
+        data: {
+          id: fallbackQuote.id,
+          rev: fallbackQuote.rev,
+          action: "confirm",
+          match: "history-NLM-1041",
+        },
+      })
+    ).status(),
+  ).toBe(409);
+  expect(
+    (
+      await request.post("/api/desk", {
+        data: {
+          id: fallbackQuote.id,
+          rev: fallbackQuote.rev,
+          action: "confirm",
+          match: "history-NLM-1086",
+        },
+      })
+    ).ok(),
+  ).toBeTruthy();
+
+  // 3. Quoted part number inside quoted history must NOT make that candidate confirmable.
+  let quotedPartQuote = await clarifiedSample();
+  quotedPartQuote = await (
+    await request.post("/api/desk", {
+      data: {
+        id: quotedPartQuote.id,
+        rev: quotedPartQuote.rev,
+        action: "reply",
+        text: "Yes, 240 V\n\nOn Tue, Nov 24, 2026, Heaters & Controls wrote:\n> Did you mean G4A87-L12?",
+      },
+    })
+  ).json();
+  for (const match of ["history-NLM-1041", "history-NLM-1086"]) {
+    expect(
+      (
+        await request.post("/api/desk", {
+          data: {
+            id: quotedPartQuote.id,
+            rev: quotedPartQuote.rev,
+            action: "confirm",
+            match,
+          },
+        })
+      ).status(),
+    ).toBe(409);
+  }
+
+  // 4. Ambiguous fallback (unmarked quoted question without recognizable quote markers) stays pending.
+  let ambiguousFallback = await clarifiedSample();
+  ambiguousFallback = await (
+    await request.post("/api/desk", {
+      data: {
+        id: ambiguousFallback.id,
+        rev: ambiguousFallback.rev,
+        action: "reply",
+        text: "The 6-inch one. Was it the 4-inch or the 6-inch heater?",
+      },
+    })
+  ).json();
+  for (const match of ["history-NLM-1041", "history-NLM-1086"]) {
+    expect(
+      (
+        await request.post("/api/desk", {
+          data: {
+            id: ambiguousFallback.id,
+            rev: ambiguousFallback.rev,
+            action: "confirm",
+            match,
+          },
+        })
+      ).status(),
+    ).toBe(409);
+  }
+
+  // 5. Reply mentioning both lengths without choosing stays pending.
+  let bothLengths = await clarifiedSample();
+  bothLengths = await (
+    await request.post("/api/desk", {
+      data: {
+        id: bothLengths.id,
+        rev: bothLengths.rev,
+        action: "reply",
+        text: "We use both the 4-inch and 6-inch heaters on that press.",
+      },
+    })
+  ).json();
+  for (const match of ["history-NLM-1041", "history-NLM-1086"]) {
+    expect(
+      (
+        await request.post("/api/desk", {
+          data: {
+            id: bothLengths.id,
+            rev: bothLengths.rev,
+            action: "confirm",
+            match,
+          },
+        })
+      ).status(),
+    ).toBe(409);
+  }
+
+  // 6. Later withdrawal ("Actually, I’m not sure which length") reopens ambiguity
+  //    while preserving all original correspondence.
+  let withdrawn = await clarifiedSample();
+  withdrawn = await (
+    await request.post("/api/desk", {
+      data: {
+        id: withdrawn.id,
+        rev: withdrawn.rev,
+        action: "reply",
+        text: "It was the 6-inch heater",
+      },
+    })
+  ).json();
+  withdrawn = await (
+    await request.post("/api/desk", {
+      data: {
+        id: withdrawn.id,
+        rev: withdrawn.rev,
+        action: "reply",
+        text: "Actually, I’m not sure which length",
+      },
+    })
+  ).json();
+  for (const match of ["history-NLM-1041", "history-NLM-1086"]) {
+    expect(
+      (
+        await request.post("/api/desk", {
+          data: {
+            id: withdrawn.id,
+            rev: withdrawn.rev,
+            action: "confirm",
+            match,
+          },
+        })
+      ).status(),
+    ).toBe(409);
+  }
+  await page.goto("/");
+  await page
+    .getByRole("complementary", { name: "Quote context" })
+    .getByRole("button", { name: "Review", exact: true })
+    .click();
+  const withdrawnDialog = page.getByRole("dialog", {
+    name: "Review product matches",
+  });
+  await expect(withdrawnDialog).toContainText("It was the 6-inch heater");
+  await expect(withdrawnDialog).toContainText(
+    "Actually, I’m not sure which length",
+  );
+  await expect(
+    withdrawnDialog.getByRole("button", { name: "Confirm G4A87-L12" }),
+  ).toBeDisabled();
+  await expect(
+    withdrawnDialog.getByRole("button", { name: "Confirm G6A92-L12" }),
+  ).toBeDisabled();
+
+  // 7. Legacy stored {id, text} reply object (no authoredText) + domain parity check.
+  const desk: Workspace = await (await request.get("/api/desk")).json();
+  const legacyQuote: Quote = {
+    ...withdrawn,
+    replies: [
+      {
+        id: "legacy-1",
+        text: "It was the 6-inch heater\n\n-----Original Message-----\nWas it the 4-inch or the 6-inch heater?",
+      },
+    ],
+  };
+  const legacyMatches = matchesFor(legacyQuote, desk.records);
+  expect(legacyMatches.map((m) => m.part).sort()).toEqual([
+    "G4A87-L12",
+    "G6A92-L12",
+  ]);
+  const legacyDecision = confirmationDecision(legacyQuote, legacyMatches);
+  expect(legacyDecision.needsClarification).toBe(false);
+  expect(legacyDecision.resolvedPart).toBe("G6A92-L12");
+  expect(legacyDecision.eligibleMatchIds).toEqual(["history-NLM-1086"]);
 });
 
 test("context stays visible across desktop and mobile, and quote switching isolates state", async ({
