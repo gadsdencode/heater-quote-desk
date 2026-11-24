@@ -1,31 +1,569 @@
 "use client";
+import React, {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
-  CopilotKitProvider,
   CopilotChat,
+  CopilotChatAssistantMessage,
+  CopilotKitProvider,
   useAgentContext,
   useComponent,
+  useConfigureSuggestions,
   useFrontendTool,
   useHumanInTheLoop,
-  useConfigureSuggestions,
+  type CopilotChatViewProps,
 } from "@copilotkit/react-core/v2";
 import "@copilotkit/react-core/v2/styles.css";
 import { z } from "zod";
-import { useMemo, useState } from "react";
-import { ExternalLink } from "lucide-react";
 import {
+  ArrowUp,
+  BookOpen,
+  Check,
+  ExternalLink,
+  FileCheck2,
+  FileSearch,
+  FileText,
+  MessageSquare,
+  PencilLine,
+  Sparkles,
+  Square,
+  Waves,
+} from "lucide-react";
+import { useReducedMotion } from "motion/react";
+import {
+  money,
   needsClarification,
+  resolvedPartFor,
   stateName,
   type Match,
   type Quote,
 } from "@/lib/domain";
 import { Button } from "./ui/button";
-type Props = {
+import { BlurFade } from "./ui/blur-fade";
+
+export type CopilotProps = {
   q: Quote;
   matches: Match[];
+  busy: boolean;
+  modelLabel: string;
+  activity: string;
+  nextLabel: string;
+  nextStep: () => void;
   confirm: (id: string) => Promise<boolean>;
   open: (panel: "pricing" | "clarification" | "sources") => void;
 };
-function Agent({ q, matches, confirm, open }: Props) {
+
+const SceneContext = createContext<CopilotProps | null>(null);
+function useScene() {
+  const scene = useContext(SceneContext);
+  if (!scene) throw new Error("Missing Quote Copilot workspace context.");
+  return scene;
+}
+
+function HeatMark({ small = false }: { small?: boolean }) {
+  return (
+    <span className={"heat-mark" + (small ? " small" : "")} aria-hidden>
+      <Waves />
+    </span>
+  );
+}
+
+function Reveal({ children }: { children: React.ReactNode }) {
+  const reduce = useReducedMotion();
+  return reduce ? (
+    <div>{children}</div>
+  ) : (
+    <BlurFade duration={0.22} offset={3} blur="2px">
+      {children}
+    </BlurFade>
+  );
+}
+
+function lengthOf(m: Match): string | null {
+  return m.specs.match(/(\d+(?:\.\d+)?)\s*in long/i)?.[1] ?? null;
+}
+
+export function SourceCards({ matches }: { matches: Match[] }) {
+  if (!matches.length) {
+    return (
+      <div className="inline-card">
+        No verified candidates found yet. Import an original order in Source
+        library or request a clearer nameplate photo and specifications.
+      </div>
+    );
+  }
+  const numericLengths = matches
+    .map((m) => Number(lengthOf(m)))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const maxLength = numericLengths.length ? Math.max(...numericLengths) : 0;
+
+  return (
+    <div className={"source-pair" + (matches.length === 1 ? " single" : "")}>
+      {matches.map((m) => {
+        const length = lengthOf(m);
+        const numeric = length ? Number(length) : 0;
+        const barWidth =
+          maxLength > 0 && numeric > 0
+            ? Math.max(24, Math.min(96, Math.round((numeric / maxLength) * 95)))
+            : 0;
+        const isCatalog = m.id.startsWith("catalog-");
+        return (
+          <a
+            className="source-plate"
+            href={m.url}
+            target="_blank"
+            rel="noreferrer"
+            key={m.id}
+            aria-label={
+              (isCatalog ? "Open catalog source " : "Open prior order ") +
+              m.source +
+              " for " +
+              m.part
+            }
+          >
+            <div className="plate-top">
+              {length ? (
+                <>
+                  <span className="spec-length">
+                    {length}
+                    <small> in</small>
+                  </span>
+                  <div className="caliper" aria-hidden>
+                    <i style={{ width: barWidth + "%" }} />
+                  </div>
+                </>
+              ) : (
+                <span className="spec-badge">
+                  {m.manufacturer || (isCatalog ? "Catalog" : "Prior order")}
+                </span>
+              )}
+            </div>
+            <strong>{m.part}</strong>
+            <span className="plate-specs">{m.specs || m.description}</span>
+            <div className="source-foot">
+              {isCatalog ? <BookOpen size={14} /> : <FileText size={14} />}
+              <span>{m.source}</span>
+              <ExternalLink size={12} />
+            </div>
+          </a>
+        );
+      })}
+    </div>
+  );
+}
+
+function AgentLabel() {
+  return (
+    <div className="chat-byline">
+      <HeatMark small />
+      <b>Quote copilot</b>
+    </div>
+  );
+}
+
+function ReviewPart({
+  matchId,
+  respond,
+  status,
+}: {
+  matchId: string;
+  respond?: (args: unknown) => Promise<void> | void;
+  status?: unknown;
+}) {
+  const { q, matches, busy, confirm } = useScene();
+  const [declined, setDeclined] = useState(false);
+  const m = matches.find((v) => v.id === matchId);
+  const unresolved = needsClarification(q, matches);
+  const resolvedPart = resolvedPartFor(q, matches);
+
+  if (!m || unresolved) {
+    return (
+      <div className="inline-card">
+        Clarify which part the customer needs before confirming a match.
+      </div>
+    );
+  }
+  if (
+    new Set(matches.map((v) => v.part)).size > 1 &&
+    resolvedPart &&
+    m.part !== resolvedPart
+  ) {
+    return (
+      <div className="inline-card">
+        Check <b>{m.part}</b> against the customer’s latest reply before
+        confirming.
+      </div>
+    );
+  }
+
+  const length = lengthOf(m);
+  const isCatalog = m.id.startsWith("catalog-");
+
+  return (
+    <div className="inline-card review-card">
+      <div className="review-head">
+        <b>{m.part}</b>
+        <span>
+          {length ? length + " in · " : ""}Qty {q.quantity}
+        </span>
+      </div>
+      {m.specs && <span className="review-specs">{m.specs}</span>}
+      <div className="review-meta">
+        <a href={m.url} target="_blank" rel="noreferrer">
+          {isCatalog ? <BookOpen size={13} /> : <FileText size={13} />}
+          <span>{m.source}</span>
+          <ExternalLink size={12} />
+        </a>
+        {m.lastCents !== null && (
+          <span className="review-ref">
+            Last quoted {money(m.lastCents)} (ref)
+          </span>
+        )}
+      </div>
+      {q.confirmed ? (
+        <p className="review-note">Owner confirmed {q.confirmed.part}.</p>
+      ) : declined ? (
+        <p className="review-note">Review declined.</p>
+      ) : respond ? (
+        <div className="dialog-actions">
+          <Button
+            size="sm"
+            disabled={busy}
+            onClick={async () => {
+              if (await confirm(m.id)) await respond({ confirmed: m.part });
+            }}
+          >
+            Confirm this part
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={async () => {
+              setDeclined(true);
+              await respond({ cancelled: true });
+            }}
+          >
+            Decline
+          </Button>
+        </div>
+      ) : (
+        status != null && <small>{String(status)}</small>
+      )}
+    </div>
+  );
+}
+
+function emptyHeadline(q: Quote, matches: Match[]) {
+  const uniqueParts = [...new Set(matches.map((m) => m.part))];
+  const resolvedPart = resolvedPartFor(q, matches);
+  if (q.delivery) return "Quote draft ready for Outlook review.";
+  if (q.approved) return "Approved at " + money(q.priceCents ?? 0) + " each.";
+  if (q.confirmed) {
+    return q.costCents === null
+      ? q.confirmed.part + " confirmed — current cost needed."
+      : q.confirmed.part + " priced — ready for owner review.";
+  }
+  if (q.replies.length > 0 && !needsClarification(q, matches) && resolvedPart) {
+    return "Customer reply points to " + resolvedPart + ".";
+  }
+  if (needsClarification(q, matches)) {
+    return uniqueParts.length + " matching parts. One detail to confirm.";
+  }
+  if (uniqueParts.length === 1) {
+    return uniqueParts[0] + " matches this request.";
+  }
+  return "No verified source match yet.";
+}
+
+function emptySummary(q: Quote, matches: Match[]) {
+  const uniqueParts = [...new Set(matches.map((m) => m.part))];
+  if (q.delivery) {
+    return "Open the prepared draft or ask Copilot to double-check any quote detail.";
+  }
+  if (q.approved) {
+    return "Prepare the editable Outlook draft with the branded quote PDF attached.";
+  }
+  if (q.confirmed) {
+    return q.costCents === null
+      ? "Verify today’s supplier cost to calculate a suggested selling price."
+      : "Review the suggested unit price, adjust if needed, and approve the quote.";
+  }
+  if (q.replies.length > 0 && !needsClarification(q, matches)) {
+    return "Review the customer’s choice with its source before adding a quote line.";
+  }
+  if (q.clarification && needsClarification(q, matches)) {
+    return q.replies.length
+      ? "The latest reply still leaves multiple candidates open. Check for another customer reply or follow up."
+      : "Clarification drafted. Check for the customer’s reply when it arrives.";
+  }
+  if (needsClarification(q, matches)) {
+    return "Compare the source-backed matches, check what is missing, or draft a clarification.";
+  }
+  if (uniqueParts.length === 1) {
+    const onlyCatalog = matches.every((m) => m.id.startsWith("catalog-"));
+    return onlyCatalog
+      ? "Matched from the manufacturer catalog with no prior customer order. Review the source before confirming."
+      : "Review the prior order source or ask Copilot to verify missing details.";
+  }
+  return "Ask Copilot what specifications to request, or import an original order in Source library.";
+}
+
+function Transcript({
+  messages = [],
+  isRunning,
+  suggestions = [],
+  onSelectSuggestion,
+  onSubmitMessage,
+  onStop,
+}: CopilotChatViewProps) {
+  const { q, matches, busy, modelLabel, activity, nextLabel, nextStep } =
+    useScene();
+  const [text, setText] = useState("");
+  const log = useRef<HTMLDivElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const follow = useRef(true);
+
+  type VisibleMessage = (typeof messages)[number];
+  type UserMsg = Extract<VisibleMessage, { role: "user" }>;
+  type AssistantMsg = Extract<VisibleMessage, { role: "assistant" }>;
+  const visibleMessages = messages.filter(
+    (m): m is UserMsg | AssistantMsg =>
+      m.role === "user" || m.role === "assistant",
+  );
+  const turns: Array<
+    | { kind: "user"; id: string; message: UserMsg }
+    | { kind: "assistant"; id: string; messages: AssistantMsg[] }
+  > = [];
+  for (const m of visibleMessages) {
+    if (m.role === "user") {
+      turns.push({ kind: "user", id: m.id, message: m });
+    } else {
+      const prev = turns.at(-1);
+      if (prev && prev.kind === "assistant") prev.messages.push(m);
+      else turns.push({ kind: "assistant", id: m.id, messages: [m] });
+    }
+  }
+  const last = visibleMessages.at(-1);
+  const latest = last?.role === "assistant" ? last.content : undefined;
+  const latestToolCount =
+    last?.role === "assistant" && Array.isArray(last.toolCalls)
+      ? last.toolCalls.length
+      : 0;
+
+  useEffect(() => {
+    if (visibleMessages.length && follow.current && log.current) {
+      log.current.scrollTop = log.current.scrollHeight;
+    }
+  }, [visibleMessages.length, latest, latestToolCount, isRunning]);
+
+  function send(value: string) {
+    if (!value.trim() || isRunning || !onSubmitMessage) return;
+    follow.current = true;
+    onSubmitMessage(value.trim());
+    setText("");
+    box.current?.focus();
+  }
+
+  function runSuggestion(
+    suggestion: (typeof suggestions)[number],
+    index: number,
+  ) {
+    if (isRunning) return;
+    follow.current = true;
+    if (onSelectSuggestion) onSelectSuggestion(suggestion, index);
+    else send(suggestion.message);
+  }
+
+  return (
+    <>
+      <div
+        className="studio-log"
+        ref={log}
+        onScroll={() => {
+          if (log.current) {
+            const el = log.current;
+            follow.current =
+              el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }
+        }}
+      >
+        <div className="log-inner">
+          <div className="time-divider">
+            <span />
+            Quote conversation
+            <span />
+          </div>
+          {turns.length === 0 ? (
+            <Reveal>
+              <div className="empty-stage">
+                <span className="empty-kicker">
+                  <Sparkles size={13} />
+                  Ready for {q.customer}
+                </span>
+                <h3>{emptyHeadline(q, matches)}</h3>
+                <p>{emptySummary(q, matches)}</p>
+              </div>
+            </Reveal>
+          ) : (
+            turns.map((turn) =>
+              turn.kind === "user" ? (
+                <div
+                  key={turn.id}
+                  className="owner-line"
+                  data-role="owner-turn"
+                >
+                  <div className="owner-bubble">
+                    {typeof turn.message.content === "string"
+                      ? turn.message.content
+                      : "Quote request"}
+                  </div>
+                  <span className="owner-avatar" aria-label="Owner">
+                    You
+                  </span>
+                </div>
+              ) : (
+                <div
+                  className="reply-line"
+                  key={turn.id}
+                  data-role="assistant-turn"
+                >
+                  <AgentLabel />
+                  {turn.messages.map((m) => (
+                    <CopilotChatAssistantMessage
+                      key={m.id}
+                      message={m}
+                      messages={messages}
+                      isRunning={isRunning}
+                      toolbarVisible={false}
+                    >
+                      {({ markdownRenderer, toolCallsView }) => (
+                        <div className="studio-markdown">
+                          {markdownRenderer}
+                          {toolCallsView}
+                        </div>
+                      )}
+                    </CopilotChatAssistantMessage>
+                  ))}
+                </div>
+              ),
+            )
+          )}
+        </div>
+      </div>
+      <div className="compose-wrap">
+        <div className="compose-inner">
+          {activity && (
+            <div role="status" className="activity">
+              <Check size={14} />
+              {activity}
+            </div>
+          )}
+          <div className="quick-actions">
+            <Button
+              size="sm"
+              variant="outline"
+              className="quick primary-quick"
+              disabled={busy}
+              onClick={nextStep}
+            >
+              {q.confirmed ? (
+                <FileCheck2 size={14} />
+              ) : q.clarification && !q.replies.length ? (
+                <MessageSquare size={14} />
+              ) : (
+                <PencilLine size={14} />
+              )}
+              {nextLabel}
+            </Button>
+            {suggestions.map((s, i) => (
+              <Button
+                key={s.title}
+                size="sm"
+                variant="ghost"
+                className="quick"
+                disabled={isRunning || (!onSelectSuggestion && !onSubmitMessage)}
+                onClick={() => runSuggestion(s, i)}
+              >
+                {s.title.toLowerCase().includes("missing") ? (
+                  <FileSearch size={14} />
+                ) : (
+                  <Sparkles size={14} />
+                )}
+                {s.title}
+              </Button>
+            ))}
+          </div>
+          <form
+            className="compose-box"
+            onSubmit={(e) => {
+              e.preventDefault();
+              send(text);
+            }}
+          >
+            <label className="sr-only" htmlFor="copilot-input">
+              Message Quote Copilot
+            </label>
+            <textarea
+              id="copilot-input"
+              ref={box}
+              rows={1}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder="Ask about this quote…"
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.nativeEvent.isComposing
+                ) {
+                  e.preventDefault();
+                  send(text);
+                }
+              }}
+            />
+            {isRunning ? (
+              <button
+                type="button"
+                className="send-control"
+                title="Stop response"
+                aria-label="Stop response"
+                onClick={onStop}
+              >
+                <Square size={15} />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className="send-control"
+                disabled={!text.trim() || !onSubmitMessage}
+                title="Send message"
+                aria-label="Send message"
+              >
+                <ArrowUp size={18} />
+              </button>
+            )}
+          </form>
+          <div className="compose-caption">
+            <span>
+              <i />
+              {modelLabel}
+            </span>
+            <span>Shift + Enter for a new line</span>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function Agent() {
+  const { q, matches, open } = useScene();
   const [error, setError] = useState("");
   const context = useMemo(
     () => ({
@@ -55,27 +593,7 @@ function Agent({ q, matches, confirm, open }: Props) {
       description:
         "Display the current evidence-backed product candidates and their original order or catalog sources.",
       parameters: z.object({}),
-      render: () => (
-        <div className="stack">
-          {matches.length
-            ? matches.map((m) => (
-                <a
-                  className="toolcard"
-                  key={m.id}
-                  href={m.url}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <b>{m.part}</b>
-                  <span>{m.specs}</span>
-                  <small>
-                    {m.source} <ExternalLink size={12} />
-                  </small>
-                </a>
-              ))
-            : "No verified candidates found. Request a clearer nameplate or additional specifications."}
-        </div>
-      ),
+      render: () => <SourceCards matches={matches} />,
     },
     [matches],
   );
@@ -99,45 +617,21 @@ function Agent({ q, matches, confirm, open }: Props) {
       description:
         "Ask the owner to confirm the one source-backed candidate identified by the latest reply. Use that candidate's exact matchId.",
       parameters: z.object({ matchId: z.string() }),
-      render: ({ args, respond, status }) => {
-        const m = matches.find((v) => v.id === args.matchId);
-        return (
-          <div className="toolcard">
-            <b>{m?.part || "Review candidate"}</b>
-            {m && (
-              <a href={m.url} target="_blank" rel="noreferrer">
-                {m.source}
-              </a>
-            )}
-            <span>{m?.specs}</span>
-            {respond && (
-              <div className="actions">
-                <Button
-                  disabled={!m || needsClarification(q, matches)}
-                  onClick={async () => {
-                    if (m && (await confirm(m.id)))
-                      await respond({ confirmed: m.part });
-                  }}
-                >
-                  Confirm this part
-                </Button>
-                <Button
-                  variant="outline"
-                  onClick={() => respond({ cancelled: true })}
-                >
-                  Decline
-                </Button>
-              </div>
-            )}
-            {!respond && <small>{String(status)}</small>}
-          </div>
-        );
-      },
+      render: ({ args, respond, status }) => (
+        <ReviewPart
+          matchId={args.matchId ?? ""}
+          respond={respond}
+          status={status}
+        />
+      ),
     },
-    [matches, confirm, q],
+    [matches, q],
   );
+
   const replyNamesOnePart =
     q.replies.length > 0 && !q.confirmed && !needsClarification(q, matches);
+  const hasMatches = matches.length > 0;
+
   useConfigureSuggestions(
     {
       suggestions: [
@@ -150,47 +644,60 @@ function Agent({ q, matches, confirm, open }: Props) {
               },
             ]
           : []),
-        {
-          title: "Compare the matches",
-          message: "Compare the candidate parts using their original sources.",
-        },
+        ...(hasMatches
+          ? [
+              {
+                title: "Compare the matches",
+                message:
+                  "Compare the candidate parts using their original sources.",
+              },
+            ]
+          : []),
         {
           title: "What is missing?",
-          message:
-            "What information is still needed before this quote can be approved?",
+          message: q.confirmed
+            ? "What current pricing or delivery information is still needed before this quote can be sent?"
+            : "What information is still needed before this quote can be approved?",
         },
       ],
       available: "always",
     },
-    [replyNamesOnePart],
+    [replyNamesOnePart, hasMatches, q.confirmed],
   );
+
   return (
-    <div className="chat-surface">
+    <>
+      {error && (
+        <div role="alert" className="demo-error">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError("")}>
+            Dismiss
+          </button>
+        </div>
+      )}
       <CopilotChat
         threadId={q.id}
-        labels={{
-          chatInputPlaceholder: "Ask Quote Copilot about this quote…",
-          welcomeMessageText:
-            "Ask about this quote, compare prior orders, or confirm the customer’s part.",
-        }}
+        chatView={Transcript}
         onError={() =>
           setError(
             "The model server could not complete this request. Check its connection, loaded model and tool-calling support, then retry.",
           )
         }
       />
-      {error && (
-        <p role="alert" className="error">
-          {error}
-        </p>
-      )}
-    </div>
+    </>
   );
 }
-export default function Copilot(props: Props) {
+
+export default function Copilot(props: CopilotProps) {
   return (
-    <CopilotKitProvider runtimeUrl="/api/copilotkit" enableInspector={false}>
-      <Agent {...props} />
-    </CopilotKitProvider>
+    <SceneContext.Provider value={props}>
+      <CopilotKitProvider
+        key={props.q.id}
+        runtimeUrl="/api/copilotkit"
+        enableInspector={false}
+      >
+        <Agent />
+      </CopilotKitProvider>
+    </SceneContext.Provider>
   );
 }
