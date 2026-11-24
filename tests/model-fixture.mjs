@@ -128,6 +128,132 @@ function extractAppContext(messages) {
   return null;
 }
 
+function extractCustomerContext(messages) {
+  for (const m of messages) {
+    if (m.role !== "system" && m.role !== "developer") continue;
+    const text = messageText(m.content);
+    const marker = text.indexOf('{"currentDraft"');
+    if (marker === -1) continue;
+    const slice = text.slice(marker);
+    let depth = 0;
+    let inStr = false;
+    let escape = false;
+    for (let i = 0; i < slice.length; i++) {
+      const ch = slice[i];
+      if (inStr) {
+        if (escape) escape = false;
+        else if (ch === "\\") escape = true;
+        else if (ch === '"') inStr = false;
+      } else {
+        if (ch === '"') inStr = true;
+        else if (ch === "{") depth++;
+        else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            try {
+              return JSON.parse(slice.slice(0, i + 1));
+            } catch {
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function parseCustomerQuantity(text) {
+  const numMatch = text.match(/\b(\d+)\s+(?:more|units?|heaters?|pieces?|cartridge|watlow)\b/i);
+  if (numMatch) return Number(numMatch[1]);
+  const words = {
+    one: 1,
+    two: 2,
+    three: 3,
+    four: 4,
+    five: 5,
+    six: 6,
+  };
+  for (const [word, num] of Object.entries(words)) {
+    if (
+      new RegExp(
+        `\\b(?:need|quote\\s+me|want|order|buy)\\s+${word}\\b|\\b${word}\\s+(?:more|units?|heaters?|watlow|cartridge)\\b`,
+        "i",
+      ).test(text)
+    ) {
+      return num;
+    }
+  }
+  return null;
+}
+
+function buildCustomerDraftUpdateArgs(text) {
+  const args = {};
+  const qty = parseCustomerQuantity(text);
+  if (qty !== null) args.quantity = qty;
+
+  if (/\bwatlow\b/i.test(text)) args.manufacturer = "Watlow";
+  if (/\bmolding\s+press\b/i.test(text)) args.machine = "Molding press";
+  if (/\bworn\s+off|unreadable|can['’]?t\s+read\s+(?:the\s+)?part\b/i.test(text)) {
+    args.partNumberUnknown = true;
+  }
+  if (/\blast\s+year|last\s+time|bought\s+.*before|previous\s+order\b/i.test(text)) {
+    args.earlierOrderRef = "Previous molding press heater order from last year";
+  }
+
+  const voltMatch = text.match(/\b(\d{2,4})\s*v(?:ac|dc|olts?)?\b/i);
+  if (voltMatch) {
+    const uncertain =
+      /\b(?:i\s+think|think|thought|probably|maybe|not\s+sure|believe|guess)\b/i.test(
+        text,
+      );
+    args.voltage = {
+      value: `${voltMatch[1]} V`,
+      certainty: uncertain ? "uncertain" : "confirmed",
+      ...(uncertain ? { note: `Customer said: I think they were ${voltMatch[1]}V` } : {}),
+    };
+  }
+
+  if (/\b(?:i['’]?m\s+)?not\s+sure\b|\bunsure\b|\bdon['’]?t\s+know\b/i.test(text)) {
+    args.length = {
+      value: "Unknown",
+      certainty: "unknown",
+      note: "Customer not sure of heater length",
+    };
+    args.suggestedCatalogPart = null;
+  } else {
+    const lenMatch = text.match(/\b(4|6)\s*-?\s*(?:inch(?:es)?|in\b)/i);
+    if (lenMatch) {
+      args.length = {
+        value: `${lenMatch[1]} in`,
+        certainty: "confirmed",
+      };
+      args.suggestedCatalogPart = lenMatch[1] === "6" ? "G6A92-L12" : "G4A87-L12";
+    }
+  }
+
+  const emailMatch = text.match(/\b([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i);
+  if (emailMatch) args.contactEmail = emailMatch[1];
+
+  const nameMatch = text.match(/\bmy\s+name\s+is\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/i);
+  if (nameMatch) args.contactName = nameMatch[1].trim();
+
+  if (/\band\s+also\s+(?:a|some|two|three)\b|\bthermocouple\b.*\bheater\b|\bheater\b.*\bthermocouple\b/i.test(text)) {
+    args.multipleItemsFlagged = true;
+    args.additionalItemsNote = text;
+  }
+
+  if (
+    /\bcartridge|firerod\b/i.test(text) &&
+    text.length > 35 &&
+    !/^it was the (?:4|6)-inch heater\.?$/i.test(text.trim())
+  ) {
+    args.description = text;
+  }
+
+  return args;
+}
+
 function isReviewPartPrompt(userText) {
   return (
     userText.includes("Use review_part to show the owner") ||
@@ -339,6 +465,52 @@ const server = createServer(async (req, res) => {
   const context = JSON.stringify(request.messages);
   if (!request.stream) {
     if (
+      request.response_format?.json_schema?.name === "customer_upload_extract"
+    ) {
+      const userContent = request.messages
+        .filter((m) => m.role === "user")
+        .map((m) => messageText(m.content))
+        .join("\n");
+      const hasG4 = /G4A87-L12/i.test(userContent);
+      const has240 = /240\s*V/i.test(userContent);
+      const fields = {
+        manufacturer: /watlow/i.test(userContent) ? "Watlow" : "",
+        partNumber: hasG4 ? "G4A87-L12" : "",
+        description: /cartridge|firerod/i.test(userContent)
+          ? "Watlow FIREROD cartridge heater"
+          : "",
+        machine: /molding\s+press/i.test(userContent) ? "Molding press" : "",
+        voltage: has240 ? "240 V" : "",
+        wattage: /250\s*W/i.test(userContent) ? "250 W" : "",
+        length: /4\s*in/i.test(userContent)
+          ? "4 in"
+          : /6\s*in/i.test(userContent)
+            ? "6 in"
+            : "",
+        diameter: /0\.375|3\/8/i.test(userContent) ? "0.375 in" : "",
+        earlierOrderRef: /NLM-1041/i.test(userContent) ? "NLM-1041" : "",
+        quantity: "",
+        uncertainNote: hasG4
+          ? ""
+          : "No clearly readable part number found; blurry details remain unknown.",
+      };
+      res.writeHead(200, { "Content-Type": "application/json" }).end(
+        JSON.stringify({
+          id: "customer-extract",
+          object: "chat.completion",
+          choices: [
+            {
+              index: 0,
+              finish_reason: "stop",
+              message: { role: "assistant", content: JSON.stringify(fields) },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    if (
       request.messages.some((m) => typeof m.content !== "string") ||
       !context.includes("NLM-1041") ||
       !context.includes("G4A87-L12")
@@ -375,6 +547,203 @@ const server = createServer(async (req, res) => {
         ],
       }),
     );
+    return;
+  }
+
+  const hasCustomerUpdateTool = request.tools?.some(
+    (t) => t.function?.name === "update_request_draft",
+  );
+  const hasPublicCatalogTool = request.tools?.some(
+    (t) => t.function?.name === "lookup_public_catalog",
+  );
+
+  if (hasCustomerUpdateTool && hasPublicCatalogTool) {
+    // Enforce zero owner-only field leakage into customer model input.
+    if (
+      /\b(?:confirmedCostCents|markupPercent|quotedUnitCents|history-NLM-|NLM-1041|NLM-1086|lastCents|search_quote_sources|review_part|compare_parts)\b/.test(
+        context,
+      )
+    ) {
+      return void res
+        .writeHead(422)
+        .end("Owner-only field leaked into customer model request.");
+    }
+
+    let lastUserIdx = -1;
+    for (let i = request.messages.length - 1; i >= 0; i--) {
+      if (request.messages[i].role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const lastUserText =
+      lastUserIdx >= 0 ? messageText(request.messages[lastUserIdx].content) : "";
+    const turnMessages =
+      lastUserIdx >= 0 ? request.messages.slice(lastUserIdx + 1) : [];
+    const toolMessagesInTurn = turnMessages.filter((m) => m.role === "tool");
+    const customerCtx = extractCustomerContext(request.messages);
+    const currentDraft = customerCtx?.currentDraft ?? {};
+    const liveQty =
+      typeof currentDraft.quantity === "number" ? currentDraft.quantity : 1;
+
+    const id = randomUUID();
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (chunkDelayMs > 0) {
+      await sleepAbortable(chunkDelayMs, req);
+      if (res.destroyed || res.writableEnded) return;
+    }
+    function emitCustomer(delta, finish_reason = null) {
+      res.write(
+        "data: " +
+          JSON.stringify({
+            id,
+            object: "chat.completion.chunk",
+            created: 1,
+            model: request.model,
+            choices: [{ index: 0, delta, finish_reason }],
+          }) +
+          "\n\n",
+      );
+    }
+
+    const calledTools = [];
+    for (const msg of turnMessages) {
+      if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
+        for (const tc of msg.tool_calls) {
+          if (tc.function?.name) calledTools.push(tc.function.name);
+        }
+      }
+    }
+
+    if (toolMessagesInTurn.length === 0) {
+      if (/\breview\b.*\brequest\b|\btake me to review\b|\bopen review\b/i.test(lastUserText)) {
+        emitCustomer({
+          role: "assistant",
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_" + id,
+              type: "function",
+              function: {
+                name: "open_intake_control",
+                arguments: JSON.stringify({ target: "review_summary" }),
+              },
+            },
+          ],
+        });
+        emitCustomer({}, "tool_calls");
+      } else if (/\bread\b.*\b(?:photo|attachment|pdf|document)\b|\binspect\b.*\b(?:photo|attachment)\b/i.test(lastUserText)) {
+        emitCustomer({
+          role: "assistant",
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_" + id,
+              type: "function",
+              function: {
+                name: "inspect_customer_uploads",
+                arguments: JSON.stringify({}),
+              },
+            },
+          ],
+        });
+        emitCustomer({}, "tool_calls");
+      } else if (/\bhow many\b|\bquantity\b|\bsummarize\b|\bconfirm my details\b/i.test(lastUserText)) {
+        const voltNote = currentDraft.voltage?.value
+          ? ` with ${currentDraft.voltage.value}${currentDraft.voltage.provenance === "customer_uncertain" ? " (marked uncertain)" : ""}`
+          : "";
+        const lenNote = currentDraft.lengthValue?.value
+          ? currentDraft.lengthValue.provenance === "unknown"
+            ? " and length marked for our team to verify"
+            : ` and ${currentDraft.lengthValue.value} length`
+          : "";
+        emitCustomer({
+          role: "assistant",
+          content: `Your request currently has quantity ${liveQty}${voltNote}${lenNote}. Our team will check any earlier order reference and verify final part fit after you submit. Open Review & submit when you’re ready to click Submit quote request.`,
+        });
+        emitCustomer({}, "stop");
+      } else {
+        const updateArgs = buildCustomerDraftUpdateArgs(lastUserText);
+        if (Object.keys(updateArgs).length > 0) {
+          emitCustomer({
+            role: "assistant",
+            tool_calls: [
+              {
+                index: 0,
+                id: "call_" + id,
+                type: "function",
+                function: {
+                  name: "update_request_draft",
+                  arguments: JSON.stringify(updateArgs),
+                },
+              },
+            ],
+          });
+          emitCustomer({}, "tool_calls");
+        } else {
+          emitCustomer({
+            role: "assistant",
+            content: `Thanks — I have your request noted for quantity ${liveQty}. You can share any additional details here, use Add photo or document, or open Enter details directly.`,
+          });
+          emitCustomer({}, "stop");
+        }
+      }
+    } else if (
+      toolMessagesInTurn.length === 1 &&
+      calledTools.includes("update_request_draft") &&
+      !calledTools.includes("lookup_public_catalog") &&
+      /\bwatlow\b|\bcartridge\b|\bfirerod\b/i.test(lastUserText) &&
+      !/\b(?:4|6)\s*-?\s*(?:inch(?:es)?|in\b)\b|\bnot\s+sure\b/i.test(lastUserText)
+    ) {
+      emitCustomer({
+        role: "assistant",
+        tool_calls: [
+          {
+            index: 0,
+            id: "call_cat_" + id,
+            type: "function",
+            function: {
+              name: "lookup_public_catalog",
+              arguments: JSON.stringify({
+                manufacturer: "Watlow",
+                query: "Watlow cartridge heater",
+                voltage: 240,
+                voltageCertainty: "clue",
+              }),
+            },
+          },
+        ],
+      });
+      emitCustomer({}, "tool_calls");
+    } else {
+      let reply = `I updated Your request (quantity ${liveQty}). When you’re ready, add your contact details in Enter details directly and open Review & submit.`;
+      if (calledTools.includes("lookup_public_catalog")) {
+        reply =
+          "I added those details to Your request, including quantity 2, molding press, and 240 V marked as an uncertain clue. I cannot look up prior orders here, so our team will check your order from last year after you submit. Here are two public Watlow catalog candidates for reference — our team will verify exact fit before quoting. Was it the 4-inch or the 6-inch heater? If you’re not sure, you can choose I’m not sure and still submit.";
+      } else if (calledTools.includes("open_intake_control")) {
+        reply =
+          "I opened Review & submit so you can double-check your details and click Submit quote request when ready.";
+      } else if (calledTools.includes("inspect_customer_uploads")) {
+        const lastTool = toolMessagesInTurn.at(-1);
+        let parsed = null;
+        try {
+          parsed = JSON.parse(messageText(lastTool.content));
+        } catch {}
+        reply =
+          parsed?.status === "suggestions_found"
+            ? "I found suggested details in your attachment — please review and confirm them beside your original file."
+            : "The nameplate text could not be read clearly, which is completely fine. Unreadable digits stay unknown and our team will inspect your original photo directly.";
+      } else if (/\b(4|6)\s*-?\s*(?:inch(?:es)?|in\b)/i.test(lastUserText)) {
+        const m = lastUserText.match(/\b(4|6)\s*-?\s*(?:inch(?:es)?|in\b)/i);
+        reply = `Got it — I recorded ${m[1]} in as a customer-provided detail for quantity ${liveQty}. Final part verification stays with our team. Whenever you’re ready, add your contact details in Enter details directly and open Review & submit.`;
+      } else if (/\bnot\s+sure\b|\bunsure\b/i.test(lastUserText)) {
+        reply = `No problem at all — I noted that the length is not sure so our team can verify it for you. You can still submit your request for quantity ${liveQty} by adding your contact details in Enter details directly and opening Review & submit.`;
+      }
+      emitCustomer({ role: "assistant", content: reply });
+      emitCustomer({}, "stop");
+    }
+
+    res.end("data: [DONE]\n\n");
     return;
   }
 

@@ -6,7 +6,8 @@ import {
 } from "@copilotkit/runtime/v2";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
-import { guard, failure } from "@/lib/http";
+import { failure } from "@/lib/http";
+import { ownerGuard } from "@/lib/owner-auth";
 import { requireModelServer } from "@/lib/model-server";
 import {
   getQuote,
@@ -152,7 +153,7 @@ let handle: ReturnType<typeof createHandler> | undefined;
 
 async function dispatch(req: Request) {
   try {
-    guard(req);
+    ownerGuard(req);
     if (req.method === "POST") {
       const pathname = new URL(req.url).pathname;
       if (pathname.endsWith("/connect") || pathname.endsWith("/run")) {
