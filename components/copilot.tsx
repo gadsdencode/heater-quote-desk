@@ -1256,7 +1256,7 @@ function Agent({
   setDraft: React.Dispatch<React.SetStateAction<string>>;
   retryHistory: () => void;
 }) {
-  const { q, matches, open } = useScene();
+  const { q, matches, open, nextLabel } = useScene();
   const { agent } = useAgent();
   const [error, setError] = useState("");
   const [historyError, setHistoryError] = useState("");
@@ -1290,6 +1290,105 @@ function Agent({
     () => confirmationDecision(q, matches),
     [q, matches],
   );
+  const unresolved =
+    decision.needsClarification ||
+    (q.replies.length > 0 && !decision.eligibleMatchIds.length);
+  const awaitingCustomerReply = Boolean(
+    !q.confirmed && q.clarification && (!q.replies.length || unresolved),
+  );
+  const replyNamesOnePart =
+    q.replies.length > 0 &&
+    !q.confirmed &&
+    !decision.needsClarification &&
+    decision.eligibleMatchIds.length > 0;
+  const hasMatches = matches.length > 0;
+
+  const suggestions = useMemo(
+    () => [
+      ...(replyNamesOnePart
+        ? [
+            {
+              title: "Review the customer’s choice",
+              message:
+                "Show me the part the customer chose so I can confirm it.",
+            },
+          ]
+        : []),
+      ...(hasMatches
+        ? [
+            {
+              title: "Compare the matches",
+              message:
+                matches.length === 1
+                  ? "Show me the matching part and its original source."
+                  : "Show me the matching parts and their original orders so I can compare them.",
+            },
+          ]
+        : []),
+      {
+        title: "What is missing?",
+        message: q.confirmed
+          ? "What pricing or delivery details are still needed before I can send this quote?"
+          : "What information is still needed before I can confirm the part and quote this?",
+      },
+    ],
+    [replyNamesOnePart, hasMatches, matches.length, q.confirmed],
+  );
+
+  const visibleContextControls = useMemo(
+    () => [
+      "Customer request",
+      ...(matches.length > 0 ? ["Review"] : []),
+      ...(q.clarification ? ["View clarification draft"] : []),
+      ...(q.delivery ? ["View prepared draft"] : []),
+      ...(q.confirmed && q.approved ? ["Open branded quote PDF"] : []),
+    ],
+    [matches.length, q.clarification, q.delivery, q.confirmed, q.approved],
+  );
+
+  const screenGuidance = useMemo(() => {
+    if (q.delivery) {
+      return `Prepared quote draft is ready. Point the owner to "${nextLabel}".`;
+    }
+    if (q.approved) {
+      return `Quote is approved. Point the owner to "${nextLabel}".`;
+    }
+    if (q.confirmed) {
+      return q.costCents === null
+        ? `${q.confirmed.part} (Qty ${q.quantity}) is confirmed and unit price is blank. Point the owner to "${nextLabel}".`
+        : `${q.confirmed.part} has a suggested unit price. Point the owner to "${nextLabel}".`;
+    }
+    if (replyNamesOnePart && decision.resolvedPart) {
+      const resolvedMatch = matches.find(
+        (m) => m.part === decision.resolvedPart,
+      );
+      const sourceText = resolvedMatch ? ` (${resolvedMatch.source})` : "";
+      return `The customer's reply points to ${decision.resolvedPart}${sourceText}. Point the owner to "Review the customer’s choice" or "${nextLabel}" to confirm this part (confirming adds Qty ${q.quantity} and leaves the selling price blank until current cost is confirmed).`;
+    }
+    if (awaitingCustomerReply) {
+      return q.replies.length > 0
+        ? `A clarification was already drafted, and the customer's latest reply still leaves multiple parts open. Point the owner to "${nextLabel}" (and "View clarification draft" if they want to inspect the saved draft).`
+        : `A clarification draft is already saved and we are waiting for the customer's reply. Point the owner to "${nextLabel}" (and "View clarification draft" if they want to inspect the saved draft).`;
+    }
+    if (decision.needsClarification) {
+      return `No clarification has been drafted yet and multiple parts match. Point the owner to "${nextLabel}" (or offer to open the editable clarification draft, which leaves the owner in control of editing, creating the Outlook draft, and sending it).`;
+    }
+    return `Point the owner to "${nextLabel}".`;
+  }, [
+    q.delivery,
+    q.approved,
+    q.confirmed,
+    q.costCents,
+    q.quantity,
+    q.replies.length,
+    nextLabel,
+    replyNamesOnePart,
+    decision.resolvedPart,
+    decision.needsClarification,
+    matches,
+    awaitingCustomerReply,
+  ]);
+
   const context = useMemo(
     () => ({
       quoteId: q.id,
@@ -1298,6 +1397,14 @@ function Agent({
       reviewedIntakeDetails: q.evidence ?? null,
       quantity: q.quantity,
       state: stateName(q),
+      primaryNextStepButton: nextLabel,
+      visibleSuggestionButtons: suggestions.map((s) => s.title),
+      visibleContextControls,
+      screenGuidance,
+      clarificationDrafted: Boolean(q.clarification),
+      awaitingCustomerReply,
+      approved: Boolean(q.approved),
+      deliveryDraftPrepared: Boolean(q.delivery),
       replies: q.replies,
       confirmed: q.confirmed,
       confirmedCostCents: q.costCents,
@@ -1307,19 +1414,35 @@ function Agent({
       needsClarification: decision.needsClarification,
       resolvedPart: decision.resolvedPart,
       eligibleMatchIds: decision.eligibleMatchIds,
+      clarificationDraftControls: {
+        editableField: "Reply text",
+        saveButton: q.sample
+          ? "Save sample clarification draft"
+          : "Create Outlook clarification draft",
+        sendsAutomatically: false,
+      },
     }),
-    [q, matches, decision],
+    [
+      q,
+      matches,
+      decision,
+      awaitingCustomerReply,
+      nextLabel,
+      suggestions,
+      visibleContextControls,
+      screenGuidance,
+    ],
   );
   useAgentContext({
     description:
-      "Owner-reviewed quoting workspace. Prices use integer USD cents. Candidates are unconfirmed.",
+      "Owner-reviewed quoting workspace. Prices use integer USD cents. Candidates are unconfirmed. Suggest only actions visible in primaryNextStepButton, visibleSuggestionButtons, and visibleContextControls, and never expose tool names, panel keys, or internal IDs in owner-facing replies.",
     value: context,
   });
   useFrontendTool(
     {
       name: "compare_parts",
       description:
-        "Display the current evidence-backed product candidates and their original order or catalog sources.",
+        "Display side-by-side comparison cards for the current source-backed matching parts and their original orders or catalog pages. Call this whenever the owner asks to see or compare the matching parts or prior orders (for example, 'Show me both orders' or 'Compare the matches').",
       parameters: z.object({}),
       handler: async () => ({
         matches: matchesRef.current,
@@ -1347,22 +1470,45 @@ function Agent({
   useFrontendTool(
     {
       name: "open_review",
-      description: "Open the owner's requested quote review surface.",
+      description:
+        "Open an editable review dialog on the owner's screen. Use panel='clarification' when the owner asks to draft or open the clarification question/email (for example, 'Draft that question' or 'Draft clarification'), leaving the owner in control of editing, creating the Outlook draft, and sending it; panel='pricing' to confirm current supplier cost or review quote pricing; panel='sources' to open product match review.",
       parameters: z.object({
         panel: z.enum(["pricing", "clarification", "sources"]),
       }),
       handler: async ({ panel }) => {
         open(panel);
-        return { opened: panel };
+        if (panel === "clarification") {
+          return {
+            opened: true,
+            dialog: "Clarification draft",
+            ownerAction: q.sample
+              ? "Edit Reply text if needed, then click Save sample clarification draft. Emails are never sent automatically."
+              : "Edit Reply text if needed, then click Create Outlook clarification draft so you can review and send it in Outlook.",
+          };
+        }
+        if (panel === "pricing") {
+          return {
+            opened: true,
+            dialog: "Quote pricing",
+            ownerAction:
+              "Confirm current supplier unit cost, review the suggested unit price, and approve the quote when ready.",
+          };
+        }
+        return {
+          opened: true,
+          dialog: "Review product matches",
+          ownerAction:
+            "Inspect the original orders and confirm the eligible part when ready.",
+        };
       },
     },
-    [open],
+    [open, q.sample],
   );
   useHumanInTheLoop(
     {
       name: "review_part",
       description:
-        "Ask the owner to confirm the one source-backed candidate identified by the latest reply. Use that candidate's exact matchId.",
+        "Show an interactive confirmation card with 'Confirm this part' and 'Decline' buttons so the owner can confirm the single eligible part identified by the customer's reply. Call this when the owner asks to review or confirm the customer's chosen part (for example, 'Show me the part the customer chose so I can confirm it'), passing that candidate's exact id from eligibleMatchIds as matchId. Wait for the owner's click.",
       parameters: z.object({ matchId: z.string() }),
       render: ({ args, respond, status, result }) => (
         <ReviewPart
@@ -1376,44 +1522,12 @@ function Agent({
     [],
   );
 
-  const replyNamesOnePart =
-    q.replies.length > 0 &&
-    !q.confirmed &&
-    !decision.needsClarification &&
-    decision.eligibleMatchIds.length > 0;
-  const hasMatches = matches.length > 0;
-
   useConfigureSuggestions(
     {
-      suggestions: [
-        ...(replyNamesOnePart
-          ? [
-              {
-                title: "Review the customer’s choice",
-                message:
-                  "Use review_part to show the owner a confirmation for the exact candidate supported by the customer’s latest reply.",
-              },
-            ]
-          : []),
-        ...(hasMatches
-          ? [
-              {
-                title: "Compare the matches",
-                message:
-                  "Compare the candidate parts using their original sources.",
-              },
-            ]
-          : []),
-        {
-          title: "What is missing?",
-          message: q.confirmed
-            ? "What current pricing or delivery information is still needed before this quote can be sent?"
-            : "What information is still needed before this quote can be approved?",
-        },
-      ],
+      suggestions,
       available: "always",
     },
-    [replyNamesOnePart, hasMatches, q.confirmed],
+    [suggestions],
   );
 
   const sessionValue = useMemo<ChatSessionContextValue>(
