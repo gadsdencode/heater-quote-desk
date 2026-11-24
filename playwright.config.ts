@@ -34,15 +34,13 @@ export default defineConfig({
         MS_CLIENT_ID: "",
         MS_CLIENT_SECRET: "",
         STANDARD_MARKUP_PERCENT: "25",
-        OPENAI_API_KEY:
-          process.env.QUOTE_LIVE_AI_TEST === "1"
-            ? process.env.OPENAI_API_KEY || ""
-            : "fixture-key",
-        OPENAI_BASE_URL:
-          process.env.QUOTE_LIVE_AI_TEST === "1"
-            ? "https://api.openai.com/v1"
-            : "http://127.0.0.1:3188/v1",
-        COPILOTKIT_OPENAI_API: "responses",
+        ...(process.env.QUOTE_LIVE_AI_TEST === "1"
+          ? {}
+          : {
+              QUOTE_LLM_BASE_URL: "http://127.0.0.1:3188/v1",
+              QUOTE_MODEL: "quote-fixture",
+              QUOTE_LLM_API_KEY: "fixture-key",
+            }),
         COPILOTKIT_TELEMETRY_DISABLED: "true",
         NEXT_TELEMETRY_DISABLED: "1",
       },

@@ -32,8 +32,8 @@ export function failure(error: unknown) {
       {
         error:
           error.status === 429
-            ? "The AI provider has reached a usage or credit limit. Check billing or enter the fields manually."
-            : "The AI provider rejected its API key. Check .env.local.",
+            ? "The model server is busy. Retry or enter the fields manually."
+            : "The model server rejected its access token. Check QUOTE_LLM_API_KEY in .env.local.",
       },
       { status: 503 },
     );

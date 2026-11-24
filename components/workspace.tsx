@@ -503,8 +503,8 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
                       />
                     ) : (
                       <p>
-                        Set OPENAI_API_KEY in .env.local and restart the app to
-                        enable quote conversations and document extraction.
+                        Set QUOTE_LLM_BASE_URL and QUOTE_MODEL in .env.local and
+                        restart the app to connect your model server.
                       </p>
                     )}
                   </section>

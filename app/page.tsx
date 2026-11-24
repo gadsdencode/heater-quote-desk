@@ -1,4 +1,5 @@
 import { headers } from "next/headers";
+import { modelServer } from "@/lib/model-server";
 import { quotes, records } from "@/lib/store";
 import { account, outlookConfigured } from "@/lib/outlook";
 import { WorkspaceView } from "@/components/workspace";
@@ -12,7 +13,7 @@ export default async function Home() {
       initial={{
         quotes: quotes(),
         records: records(),
-        ai: Boolean(process.env.OPENAI_API_KEY),
+        ai: Boolean(modelServer()),
         outlook: outlookConfigured(),
         account: Boolean(await account()),
       }}

@@ -160,7 +160,7 @@ function Agent({ q, matches, confirm, open }: Props) {
         threadId={q.id}
         onError={() =>
           setError(
-            "The model could not complete this request. Verify the provider key, model access and account balance, then retry.",
+            "The model server could not complete this request. Check its connection, loaded model and tool-calling support, then retry.",
           )
         }
       />

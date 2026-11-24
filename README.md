@@ -12,7 +12,9 @@ Copy-Item .env.example .env.local
 npm run dev
 ~~~
 
-Open http://localhost:3000. The sample workflow works with empty environment values. Set OPENAI_API_KEY for conversations and visual document extraction. QUOTE_MODEL defaults to gpt-4.1-mini. The quote agent uses CopilotKit’s runtime, and the document reader uses the OpenAI Responses API. Both use server-side credentials. Opening chat sends quote context to the configured model. Choosing AI extraction sends the selected original or request to the provider.
+Open http://localhost:3000. The sample workflow works with empty AI settings. For self-hosted inference, set QUOTE_LLM_BASE_URL to the server’s API base (including its /v1 prefix), QUOTE_MODEL to an ID advertised by that server, and QUOTE_LLM_API_KEY to its access token if required. Keep these values in .env.local and restart the app after changing them.
+
+The quote copilot and document reader both call the configured server’s Chat Completions endpoint. CopilotKit requires streamed tool calls to show candidate comparisons and confirmation cards. The document reader requests structured JSON and sends images or PDFs as attachments. File support depends on the inference server and model. The owner can transcribe an unsupported file manually. [CopilotKit model configuration](https://docs.copilotkit.ai/model-selection)
 
 The server is a single-owner local scaffold. It binds to loopback. Quotes, original uploaded files, reviewed records, and draft receipts are stored in SQLite under .quote-desk in this folder. Use QUOTE_DATA_DIR to change the directory. Back up the directory with the app stopped. Microsoft login sessions are in server memory and expire on restart.
 
@@ -68,7 +70,7 @@ npm run build
 npm test
 ~~~
 
-Tests launch the production server on port 3187 with an isolated temporary database and sample mailbox. Windows uses installed Edge. On other platforms run npx playwright install chromium first. Set PLAYWRIGHT_CHANNEL to override the browser. To include a real CopilotKit tool call with fictional data, set QUOTE_LIVE_AI_TEST=1 and supply OPENAI_API_KEY in the shell before npm test. Keep .env.local, .quote-desk and test output out of source control.
+Tests launch the production server on port 3187 with an isolated temporary database and sample mailbox. Windows uses installed Edge. On other platforms run npx playwright install chromium first. Set PLAYWRIGHT_CHANNEL to override the browser. To test CopilotKit with fictional data on the configured inference server, set QUOTE_LIVE_AI_TEST=1 before npm test. The live test uses the same model, URL and credentials as the app. Keep .env.local, .quote-desk and test output out of source control.
 
 The default test suite uses a loopback-only model fixture on port 3188. The fixture requires the real CopilotKit request to contain both part numbers and the registered comparison tool before emitting its tool call.
 

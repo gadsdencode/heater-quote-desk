@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { modelServer } from "@/lib/model-server";
 import { randomUUID } from "node:crypto";
 import {
   account,
@@ -42,7 +43,7 @@ export async function GET(req: Request) {
     return Response.json({
       quotes: quotes(),
       records: records(),
-      ai: Boolean(process.env.OPENAI_API_KEY),
+      ai: Boolean(modelServer()),
       outlook: outlookConfigured(),
       account: Boolean(await account()),
     });
