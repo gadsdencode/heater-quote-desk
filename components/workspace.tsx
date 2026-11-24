@@ -308,6 +308,12 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
                     </div>
                   </div>
                   <p className="request">{q.notes}</p>
+                  {q.evidence && (
+                    <div className="reply">
+                      <b>Reviewed product details</b>
+                      <p className="preserve">{q.evidence}</p>
+                    </div>
+                  )}
                   {q.files.length > 0 && (
                     <div className="attachments">
                       {q.files.map((f) => (

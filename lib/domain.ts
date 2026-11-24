@@ -42,6 +42,7 @@ export type Quote = {
   customer: string;
   email: string;
   notes: string;
+  evidence?: string;
   quantity: number;
   channel: "Outlook" | "Phone";
   sample: boolean;
@@ -90,6 +91,7 @@ export const inputFields = z.object({
   customer: z.string().trim().min(1).max(160),
   email: z.string().email().max(254),
   notes: z.string().trim().min(1).max(24000),
+  evidence: z.string().trim().max(6000).optional(),
   quantity: z.number().int().min(1).max(10000),
 });
 export const recordFields = z.object({
@@ -126,7 +128,8 @@ export function matchesFor(
   query = "",
 ): Match[] {
   const source = normalize(
-    query || [q.notes, q.title, ...q.replies.map((r) => r.text)].join(" "),
+    query ||
+      [q.notes, q.evidence, q.title, ...q.replies.map((r) => r.text)].join(" "),
   );
   const terms = source.split(" ").filter((w) => w.length > 2);
   const records = history
@@ -194,7 +197,10 @@ export function needsClarification(q: Quote, matches: Match[]) {
   if (q.replies.length || new Set(matches.map((m) => m.part)).size < 2)
     return false;
   return !matches.some((m) =>
-    q.notes.toLowerCase().includes(m.part.toLowerCase()),
+    [q.notes, q.evidence]
+      .join(" ")
+      .toLowerCase()
+      .includes(m.part.toLowerCase()),
   );
 }
 export function clarificationText(q: Quote, matches: Match[]) {

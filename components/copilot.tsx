@@ -27,6 +27,7 @@ function Agent({ q, matches, confirm, open }: Props) {
       quoteId: q.id,
       customer: q.customer,
       request: q.notes,
+      reviewedIntakeDetails: q.evidence ?? null,
       quantity: q.quantity,
       state: stateName(q),
       replies: q.replies,

@@ -105,6 +105,7 @@ type NewQuote = Pick<
   | "customer"
   | "email"
   | "notes"
+  | "evidence"
   | "quantity"
   | "channel"
   | "files"

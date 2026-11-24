@@ -9,6 +9,7 @@ type Entry = {
   customer: string;
   email: string;
   notes: string;
+  evidence?: string;
   quantity: number;
   files: Attachment[];
   sourceId?: string;
@@ -218,12 +219,34 @@ export function Intake({
                     quantity:
                       Number(v.quantity) > 0 ? Number(v.quantity) : e.quantity,
                     notes: e.notes || v.notes,
+                    evidence: [
+                      ["Manufacturer", v.manufacturer],
+                      ["Part number", v.part],
+                      ["Description", v.description],
+                      ["Machine", v.machine],
+                      ["Specifications", v.specs],
+                      ["Source notes", v.notes],
+                    ]
+                      .filter(([, value]) => value)
+                      .map(([label, value]) => label + ": " + value)
+                      .join("\n")
+                      .slice(0, 6000),
                   }));
                 })
               }
             >
               <ScanText /> Read request with AI
             </Button>
+          )}
+          {entry.evidence !== undefined && (
+            <label>
+              Extracted product details — review before saving
+              <textarea
+                rows={5}
+                value={entry.evidence}
+                onChange={(e) => field("evidence", e.target.value)}
+              />
+            </label>
           )}
           <div className="two">
             <label>

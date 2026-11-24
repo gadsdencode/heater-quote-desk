@@ -128,6 +128,18 @@ test("phone intake and source-backed catalog lookup", async ({ page }) => {
   await page
     .getByLabel("Request notes")
     .fill("Please quote Watlow FIREROD G4A87-L12.");
+  if (process.env.QUOTE_LIVE_AI_TEST !== "1") {
+    await page
+      .getByLabel("Request notes")
+      .fill("Please quote the heater identified in the attached sheet.");
+    await page
+      .locator("input[type=file]")
+      .setInputFiles("public/samples/NLM-1041.pdf");
+    await page.getByRole("button", { name: "Read request with AI" }).click();
+    await expect(page.getByLabel(/Extracted product details/)).toHaveValue(
+      /G4A87-L12/,
+    );
+  }
   await page.getByLabel("Quote title").fill("Replacement cartridge");
   await page.getByLabel("Quantity", { exact: true }).fill("3");
   await page.getByRole("button", { name: "Create quote", exact: true }).click();
