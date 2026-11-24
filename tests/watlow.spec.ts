@@ -826,10 +826,32 @@ test("context stays visible across desktop and mobile, and quote switching isola
     chat.locator('[data-role="assistant-turn"] a.source-plate').first(),
   ).toBeVisible({ timeout: 30000 });
 
-  // Scroll transcript and confirm desktop sidebar stays in viewport.
-  await page.locator(".studio-log").evaluate((el) => {
-    el.scrollTop = el.scrollHeight;
+  // Scroll transcript via real mousewheel over the chat pane and confirm
+  // the transcript scrolls internally while desktop sidebar stays in viewport.
+  await page.locator(".log-inner").evaluate((el) => {
+    const spacer = document.createElement("div");
+    spacer.setAttribute("data-test-spacer", "1");
+    spacer.style.height = "1200px";
+    el.appendChild(spacer);
   });
+  const logBox = await page.locator(".studio-log").boundingBox();
+  expect(logBox).not.toBeNull();
+  await page.locator(".studio-log").evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await page.mouse.move(
+    logBox!.x + logBox!.width / 2,
+    logBox!.y + logBox!.height / 2,
+  );
+  await page.mouse.wheel(0, 1800);
+  await expect
+    .poll(() => page.locator(".studio-log").evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(200);
+  const docOverflowY = await page.evaluate(
+    () => document.documentElement.scrollHeight - window.innerHeight,
+  );
+  expect(docOverflowY).toBeLessThanOrEqual(1);
+  await page.locator('[data-test-spacer="1"]').evaluate((el) => el.remove());
   await expect(sidebar).toBeInViewport();
   await expect(sidebar.getByText("Northline Molding")).toBeInViewport();
 

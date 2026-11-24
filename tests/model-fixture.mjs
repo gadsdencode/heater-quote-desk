@@ -1,6 +1,101 @@
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 
+function messageText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part?.text === "string" ? part.text : ""))
+      .join(" ");
+  }
+  return "";
+}
+
+function buildSearchArgs(userText) {
+  const args = { query: userText };
+  if (
+    /\b(?:check|search|look\s*up|in|from)\s+(?:the\s+)?(?:watlow\s+)?catalog\b|\bcatalog\s+only\b|\bexplicit\s+catalog\b/i.test(
+      userText,
+    )
+  ) {
+    args.scope = "catalog";
+  } else if (/\bhistory\s+only\b/i.test(userText)) {
+    args.scope = "history_only";
+  } else if (/\bboth\s+history\s+and\s+catalog\b/i.test(userText)) {
+    args.scope = "all";
+  } else {
+    args.scope = "history_first";
+  }
+
+  const partMatch = userText.match(
+    /\b([A-Z]{1,4}\d[A-Z0-9]*-[A-Z0-9]+|[A-Z]{2,4}-\d{3,})\b/,
+  );
+  if (partMatch && !/^(?:NLM|Q)-\d+/i.test(partMatch[1])) {
+    args.partNumber = partMatch[1];
+  }
+
+  const voltMatch = userText.match(/\b(\d{2,4})\s*(?:v(?:ac|dc)?|volts?)\b/i);
+  if (voltMatch) {
+    args.voltage = Number(voltMatch[1]);
+    args.voltageCertainty =
+      /\b(?:i\s+think|think|thought|maybe|probably|might|unsure|not\s+sure|approx)\b/i.test(
+        userText,
+      )
+        ? "clue"
+        : "firm";
+  }
+
+  return args;
+}
+
+function isSearchPrompt(userText) {
+  if (userText.includes("Compare the candidate parts")) return false;
+  if (userText.includes("Use review_part to show the owner")) return false;
+  return (
+    /\b(?:did we sell|search|find|look\s*up|other orders?|prior orders?|order history|approved quotes?|catalog|catalogue|handwritten|another\b|sold\b|history|records?|480\s*v|120\s*v|immersion)\b/i.test(
+      userText,
+    ) ||
+    /\b(?:G4A87-L12|G6A92-L12|[A-Z]{2,4}-\d{3,})\b/.test(userText)
+  );
+}
+
+function summarizeSearchToolResult(rawContent) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return "Source search failed: unreadable server response.";
+  }
+  if (!parsed || parsed.ok === false || parsed.status === "error") {
+    return (
+      "Source search failed: " +
+      (parsed?.error || "Could not search sources.")
+    );
+  }
+  if (!Array.isArray(parsed.results) || parsed.results.length === 0) {
+    return `No matching sources found for ${parsed.customer}. ${parsed.note || ""}`.trim();
+  }
+  const lines = parsed.results.map((item) => {
+    const bits = [
+      item.originalLabel,
+      item.part || "part number unlisted",
+    ];
+    if (typeof item.historicalUnitPriceCents === "number") {
+      bits.push(
+        `historical price $${(item.historicalUnitPriceCents / 100).toFixed(2)} (ref only)`,
+      );
+    }
+    if (Array.isArray(item.conflicts) && item.conflicts.length > 0) {
+      bits.push(item.conflicts[0]);
+    }
+    if (Array.isArray(item.missingSpecs) && item.missingSpecs.length > 0) {
+      bits.push(`missing ${item.missingSpecs.join(", ")}`);
+    }
+    return `- ${bits.join(" · ")}`;
+  });
+  return `Found ${parsed.results.length} source(s) for ${parsed.customer}:\n${lines.join("\n")}`;
+}
+
 // Only the inference server is simulated. Requests, CopilotKit tools and the UI are real.
 const server = createServer(async (req, res) => {
   if (req.url === "/health") return void res.end("ready");
@@ -57,20 +152,32 @@ const server = createServer(async (req, res) => {
     );
     return;
   }
-  if (
-    !context.includes("G6A92-L12") ||
-    !context.includes("G4A87-L12") ||
-    !request.tools?.some((t) => t.function?.name === "compare_parts")
-  ) {
+
+  const hasCompareTool = request.tools?.some(
+    (t) => t.function?.name === "compare_parts",
+  );
+  const hasSearchTool = request.tools?.some(
+    (t) => t.function?.name === "search_quote_sources",
+  );
+  if (!context.includes("quoteId") || !hasCompareTool || !hasSearchTool) {
     return void res
       .writeHead(422)
-      .end("Missing quote context or comparison tool.");
+      .end("Missing quote context, compare_parts, or search_quote_sources tool.");
   }
-  const needsApproval = context.includes("Use review_part to show the owner");
-  const tool = needsApproval ? "review_part" : "compare_parts";
-  const args = needsApproval
-    ? JSON.stringify({ matchId: "history-NLM-1086" })
-    : "{}";
+
+  let lastUserIdx = -1;
+  for (let i = request.messages.length - 1; i >= 0; i--) {
+    if (request.messages[i].role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  const lastUserText =
+    lastUserIdx >= 0 ? messageText(request.messages[lastUserIdx].content) : "";
+  const turnMessages =
+    lastUserIdx >= 0 ? request.messages.slice(lastUserIdx + 1) : [];
+  const toolMessagesInTurn = turnMessages.filter((m) => m.role === "tool");
+
   const id = randomUUID();
   res.writeHead(200, { "Content-Type": "text/event-stream" });
   function emit(delta, finish_reason = null) {
@@ -86,10 +193,39 @@ const server = createServer(async (req, res) => {
         "\n\n",
     );
   }
-  if (request.messages.some((m) => m.role === "tool")) {
-    emit({ role: "assistant", content: "The owner reviewed the result." });
+
+  if (toolMessagesInTurn.length > 0) {
+    const lastToolMsg = toolMessagesInTurn.at(-1);
+    const toolCallId = lastToolMsg.tool_call_id;
+    let calledToolName = "";
+    for (const msg of turnMessages) {
+      if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
+        const found = msg.tool_calls.find((tc) => tc.id === toolCallId);
+        if (found?.function?.name) {
+          calledToolName = found.function.name;
+          break;
+        }
+      }
+    }
+    const reply =
+      calledToolName === "search_quote_sources"
+        ? summarizeSearchToolResult(messageText(lastToolMsg.content))
+        : "The owner reviewed the result.";
+    emit({ role: "assistant", content: reply });
     emit({}, "stop");
   } else {
+    let tool;
+    let args;
+    if (lastUserText.includes("Use review_part to show the owner")) {
+      tool = "review_part";
+      args = JSON.stringify({ matchId: "history-NLM-1086" });
+    } else if (isSearchPrompt(lastUserText)) {
+      tool = "search_quote_sources";
+      args = JSON.stringify(buildSearchArgs(lastUserText));
+    } else {
+      tool = "compare_parts";
+      args = "{}";
+    }
     emit({
       role: "assistant",
       tool_calls: [
