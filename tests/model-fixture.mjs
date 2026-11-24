@@ -7,6 +7,23 @@ const port = Number(process.env.PORT || 3188);
 // Never used to answer prompts — every reply is computed strictly from the current HTTP request.
 let inferenceCalls = 0;
 let recordedRequests = [];
+let chunkDelayMs = 0;
+
+function sleepAbortable(ms, req) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      req.off("close", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    req.once("close", done);
+  });
+}
 
 function messageText(content) {
   if (typeof content === "string") return content;
@@ -143,9 +160,21 @@ const server = createServer(async (req, res) => {
   if (req.method === "POST" && req.url === "/reset-stats") {
     inferenceCalls = 0;
     recordedRequests = [];
+    chunkDelayMs = 0;
     return void res
       .writeHead(200, { "Content-Type": "application/json" })
       .end(JSON.stringify({ ok: true }));
+  }
+  if (req.method === "POST" && req.url === "/config") {
+    const bodyChunks = [];
+    for await (const chunk of req) bodyChunks.push(chunk);
+    const cfg = JSON.parse(Buffer.concat(bodyChunks).toString() || "{}");
+    if (typeof cfg.chunkDelayMs === "number" && cfg.chunkDelayMs >= 0) {
+      chunkDelayMs = cfg.chunkDelayMs;
+    }
+    return void res
+      .writeHead(200, { "Content-Type": "application/json" })
+      .end(JSON.stringify({ ok: true, chunkDelayMs }));
   }
   if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
     return void res.writeHead(404).end();
@@ -236,6 +265,10 @@ const server = createServer(async (req, res) => {
 
   const id = randomUUID();
   res.writeHead(200, { "Content-Type": "text/event-stream" });
+  if (chunkDelayMs > 0) {
+    await sleepAbortable(chunkDelayMs, req);
+    if (res.destroyed || res.writableEnded) return;
+  }
   function emit(delta, finish_reason = null) {
     res.write(
       "data: " +
