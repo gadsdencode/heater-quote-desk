@@ -1,11 +1,12 @@
 import { file } from "@/lib/store";
-import { guard, failure } from "@/lib/http";
+import { failure } from "@/lib/http";
+import { ownerGuard } from "@/lib/owner-auth";
 export async function GET(
   req: Request,
   c: { params: Promise<{ id: string }> },
 ) {
   try {
-    guard(req);
+    ownerGuard(req);
     const f = await file((await c.params).id);
     return new Response(new Uint8Array(f.bytes), {
       headers: {

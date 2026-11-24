@@ -193,6 +193,14 @@ export async function prepareDraft(
       url: null,
       sample: true,
     };
+  if (q.channel === "Web" && !outlookConfigured())
+    return {
+      id: "web-" + q.id + "-" + kind,
+      kind,
+      body,
+      url: null,
+      sample: false,
+    };
   const mailbox = await account();
   if (!mailbox || (q.mailbox && q.mailbox !== mailbox))
     throw new Problem(
@@ -234,16 +242,17 @@ export async function prepareDraft(
   if (receipt.phase === "creating") {
     receipt.started = Date.now();
     await persist();
-    const message = q.sourceId
-      ? await graph(
-          "messages/" + encodeURIComponent(q.sourceId) + "/createReply",
-          "POST",
-          {
-            comment: body,
-            message: { singleValueExtendedProperties: properties },
-          },
-        )
-      : await graph("messages", "POST", {
+    const message =
+      q.channel === "Outlook" && q.sourceId
+        ? await graph(
+            "messages/" + encodeURIComponent(q.sourceId) + "/createReply",
+            "POST",
+            {
+              comment: body,
+              message: { singleValueExtendedProperties: properties },
+            },
+          )
+        : await graph("messages", "POST", {
           subject:
             (kind === "quote" ? "Quote " : "Product clarification ") +
             quoteNo(q) +

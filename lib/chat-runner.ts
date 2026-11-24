@@ -147,10 +147,23 @@ function hasCompleteAssistantTextForStoppedRun(
   });
 }
 
+export type DurableQuoteAgentRunnerOptions = {
+  canPersistThread?: (threadId: string) => Promise<boolean>;
+  customerSafeErrors?: boolean;
+};
+
 export class DurableQuoteAgentRunner
   extends AgentRunner
   implements ThreadOwnershipRunner
 {
+  private readonly canPersistThread: (threadId: string) => Promise<boolean>;
+  private readonly customerSafeErrors: boolean;
+
+  constructor(options: DurableQuoteAgentRunnerOptions = {}) {
+    super();
+    this.canPersistThread = options.canPersistThread ?? quoteExists;
+    this.customerSafeErrors = Boolean(options.customerSafeErrors);
+  }
   async isThreadAccessible(
     threadId: string,
     scope: LocalThreadEndpointScope,
@@ -304,7 +317,7 @@ export class DurableQuoteAgentRunner
         const shouldPersistPartial =
           isValidUuid &&
           hasCompleteAssistantTextForStoppedRun(deltaMessages, emittedIds) &&
-          (await quoteExists(request.threadId));
+          (await this.canPersistThread(request.threadId));
         if (shouldPersistPartial) {
           const parentRunId = await getLatestChatRunId(request.threadId);
           await commitChatRun({
@@ -328,8 +341,9 @@ export class DurableQuoteAgentRunner
 
       if (runErrored) {
         const heldRec = heldTerminalEvent as Record<string, unknown> | null;
-        const message =
-          runFailedError instanceof Error
+        const message = this.customerSafeErrors
+          ? "The assistant could not respond right now. You can continue entering your details directly and submit your request."
+          : runFailedError instanceof Error
             ? runFailedError.message
             : heldRec && typeof heldRec.message === "string"
               ? heldRec.message
@@ -361,7 +375,7 @@ export class DurableQuoteAgentRunner
 
       let syncedMessages: Message[] | null = null;
       const shouldPersist =
-        isValidUuid && (await quoteExists(request.threadId));
+        isValidUuid && (await this.canPersistThread(request.threadId));
 
       if (shouldPersist) {
         try {
@@ -391,8 +405,9 @@ export class DurableQuoteAgentRunner
           );
           emit({
             type: EventType.RUN_ERROR,
-            message:
-              "Could not save this conversation to database storage. Your unsent message has been preserved so you can retry.",
+            message: this.customerSafeErrors
+              ? "We could not save this message right now. Your details are still here — please try again."
+              : "Could not save this conversation to database storage. Your unsent message has been preserved so you can retry.",
             code: "PERSISTENCE_FAILED",
           });
           return;
@@ -431,8 +446,9 @@ export class DurableQuoteAgentRunner
           activeSubject.error(error);
           return;
         }
-        const message =
-          error instanceof Problem
+        const message = this.customerSafeErrors
+          ? "Could not save or complete this message right now. Your request details are safe — please retry or use the form."
+          : error instanceof Problem
             ? error.message
             : "Could not complete or save this conversation turn.";
         const code =

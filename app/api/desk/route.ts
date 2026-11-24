@@ -30,13 +30,14 @@ import {
   unitSuggestion,
   type Attachment,
 } from "@/lib/domain";
-import { failure, guard } from "@/lib/http";
+import { failure } from "@/lib/http";
+import { ownerGuard } from "@/lib/owner-auth";
 import { quotePDF } from "@/lib/pdf";
 import { extract } from "@/lib/extract";
 export const dynamic = "force-dynamic";
 export async function GET(req: Request) {
   try {
-    guard(req);
+    ownerGuard(req);
     const u = new URL(req.url);
     if (u.searchParams.get("view") === "inbox")
       return Response.json(await inbox());
@@ -69,7 +70,7 @@ async function attachment(id: string): Promise<Attachment> {
 }
 export async function POST(req: Request) {
   try {
-    guard(req);
+    ownerGuard(req);
     if (req.headers.get("content-type")?.startsWith("multipart/form-data")) {
       const form = await req.formData(),
         f = form.get("file");

@@ -49,7 +49,7 @@ export type Quote = {
   notes: string;
   evidence?: string;
   quantity: number;
-  channel: "Outlook" | "Phone";
+  channel: "Outlook" | "Phone" | "Web";
   sample: boolean;
   created: string;
   files: Attachment[];

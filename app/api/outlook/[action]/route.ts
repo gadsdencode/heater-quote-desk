@@ -1,11 +1,12 @@
-import { guard, failure } from "@/lib/http";
+import { failure } from "@/lib/http";
+import { ownerGuard } from "@/lib/owner-auth";
 import { signIn, finishSignIn } from "@/lib/outlook";
 export async function GET(
   req: Request,
   ctx: { params: Promise<{ action: string }> },
 ) {
   try {
-    guard(req);
+    ownerGuard(req);
     const { action } = await ctx.params;
     if (action === "connect") return Response.redirect(await signIn());
     if (action === "callback") {
