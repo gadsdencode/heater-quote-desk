@@ -1,10 +1,74 @@
 import "server-only";
 import { join } from "node:path";
-import { PDFParse } from "pdf-parse";
-import { createWorker } from "tesseract.js";
 import { Problem } from "./store";
 
+function ensurePdfDomPolyfills() {
+  const g = globalThis as Record<string, unknown>;
+  if (typeof g.DOMMatrix === "undefined") {
+    class MinimalDOMMatrix {
+      a = 1;
+      b = 0;
+      c = 0;
+      d = 1;
+      e = 0;
+      f = 0;
+      constructor(init?: number[] | string) {
+        if (Array.isArray(init) && init.length >= 6) {
+          [this.a, this.b, this.c, this.d, this.e, this.f] = init;
+        }
+      }
+      multiplySelf() {
+        return this;
+      }
+      preMultiplySelf() {
+        return this;
+      }
+      translate(tx = 0, ty = 0) {
+        const m = new MinimalDOMMatrix([
+          this.a,
+          this.b,
+          this.c,
+          this.d,
+          this.e + tx,
+          this.f + ty,
+        ]);
+        return m;
+      }
+      scale(sx = 1, sy = sx) {
+        return new MinimalDOMMatrix([
+          this.a * sx,
+          this.b * sx,
+          this.c * sy,
+          this.d * sy,
+          this.e,
+          this.f,
+        ]);
+      }
+      invertSelf() {
+        return this;
+      }
+    }
+    g.DOMMatrix = MinimalDOMMatrix;
+  }
+  if (typeof g.Path2D === "undefined") {
+    g.Path2D = class MinimalPath2D {};
+  }
+  if (typeof g.ImageData === "undefined") {
+    g.ImageData = class MinimalImageData {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(width: number, height: number) {
+        this.width = width;
+        this.height = height;
+        this.data = new Uint8ClampedArray(width * height * 4);
+      }
+    };
+  }
+}
+
 async function readImage(bytes: Uint8Array) {
+  const { createWorker } = await import("tesseract.js");
   const worker = await createWorker("eng", 1, {
     langPath: join(
       process.cwd(),
@@ -30,6 +94,8 @@ export async function readSourceText(source: {
 }) {
   try {
     if (source.mime !== "application/pdf") return await readImage(source.bytes);
+    ensurePdfDomPolyfills();
+    const { PDFParse } = await import("pdf-parse");
     const pdf = new PDFParse({ data: Uint8Array.from(source.bytes) });
     try {
       const document = await pdf.getText();
@@ -37,12 +103,16 @@ export async function readSourceText(source: {
       for (const page of document.pages) {
         let text = page.text.trim();
         if (text.length < 35) {
-          const rendered = await pdf.getScreenshot({
-            partial: [page.num],
-            desiredWidth: 1700,
-            imageDataUrl: false,
-          });
-          text = (await readImage(rendered.pages[0].data)) || text;
+          try {
+            const rendered = await pdf.getScreenshot({
+              partial: [page.num],
+              desiredWidth: 1700,
+              imageDataUrl: false,
+            });
+            text = (await readImage(rendered.pages[0].data)) || text;
+          } catch {
+            // Canvas rendering unavailable on serverless; keep extracted PDF text.
+          }
         }
         if (text) pages.push(text);
       }
