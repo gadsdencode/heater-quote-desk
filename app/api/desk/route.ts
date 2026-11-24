@@ -22,9 +22,9 @@ import {
 } from "@/lib/store";
 import {
   clarificationText,
+  confirmationDecision,
   inputFields,
   matchesFor,
-  needsClarification,
   recordFields,
   summaryText,
   unitSuggestion,
@@ -209,8 +209,16 @@ export async function POST(req: Request) {
             typeof b.text === "string" && b.text.trim()
               ? z.string().trim().min(1).max(16000).parse(b.text)
               : "";
+          const authored =
+            q.sample && typeof b.authoredText === "string" && b.authoredText.trim()
+              ? z.string().trim().min(1).max(16000).parse(b.authoredText)
+              : undefined;
           if (explicit && !q.conversationId)
-            q.replies.push({ id: randomUUID(), text: explicit });
+            q.replies.push({
+              id: randomUUID(),
+              text: explicit,
+              ...(authored ? { authoredText: authored } : {}),
+            });
           else if (q.sample)
             q.replies = [
               {
@@ -230,13 +238,24 @@ export async function POST(req: Request) {
           if (q.confirmed) throw new Problem("Part already confirmed.", 409);
           if (q.clarification && !q.replies.length)
             throw new Problem("Record the customer’s reply first.", 409);
-          if (needsClarification(q, matches))
+          const decision = confirmationDecision(q, matches);
+          if (decision.needsClarification || !decision.eligibleMatchIds.length)
             throw new Problem(
-              "Resolve the ambiguous match with the customer first.",
+              decision.reason ||
+                "Resolve the ambiguous match with the customer first.",
               409,
             );
           const m = matches.find((r) => r.id === b.match);
           if (!m) throw new Problem("Select a current source-backed match.");
+          if (!decision.eligibleMatchIds.includes(m.id))
+            throw new Problem(
+              "Customer evidence identifies " +
+                decision.resolvedPart +
+                ", not " +
+                m.part +
+                ". Review the customer’s latest reply before confirming.",
+              409,
+            );
           q.confirmed = m;
           break;
         }

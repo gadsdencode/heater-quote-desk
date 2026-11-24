@@ -36,9 +36,8 @@ import {
 } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import {
+  confirmationDecision,
   money,
-  needsClarification,
-  resolvedPartFor,
   stateName,
   type Match,
   type Quote,
@@ -178,25 +177,20 @@ function ReviewPart({
   const { q, matches, busy, confirm } = useScene();
   const [declined, setDeclined] = useState(false);
   const m = matches.find((v) => v.id === matchId);
-  const unresolved = needsClarification(q, matches);
-  const resolvedPart = resolvedPartFor(q, matches);
+  const decision = confirmationDecision(q, matches);
 
-  if (!m || unresolved) {
+  if (!m || decision.needsClarification || !decision.eligibleMatchIds.length) {
     return (
       <div className="inline-card">
         Clarify which part the customer needs before confirming a match.
       </div>
     );
   }
-  if (
-    new Set(matches.map((v) => v.part)).size > 1 &&
-    resolvedPart &&
-    m.part !== resolvedPart
-  ) {
+  if (!decision.eligibleMatchIds.includes(m.id)) {
     return (
       <div className="inline-card">
-        Check <b>{m.part}</b> against the customer’s latest reply before
-        confirming.
+        Customer evidence identifies <b>{decision.resolvedPart}</b>, not{" "}
+        <b>{m.part}</b>. Check the customer’s latest reply before confirming.
       </div>
     );
   }
@@ -261,7 +255,7 @@ function ReviewPart({
 
 function emptyHeadline(q: Quote, matches: Match[]) {
   const uniqueParts = [...new Set(matches.map((m) => m.part))];
-  const resolvedPart = resolvedPartFor(q, matches);
+  const decision = confirmationDecision(q, matches);
   if (q.delivery) return "Quote draft ready for Outlook review.";
   if (q.approved) return "Approved at " + money(q.priceCents ?? 0) + " each.";
   if (q.confirmed) {
@@ -269,10 +263,14 @@ function emptyHeadline(q: Quote, matches: Match[]) {
       ? q.confirmed.part + " confirmed — current cost needed."
       : q.confirmed.part + " priced — ready for owner review.";
   }
-  if (q.replies.length > 0 && !needsClarification(q, matches) && resolvedPart) {
-    return "Customer reply points to " + resolvedPart + ".";
+  if (
+    q.replies.length > 0 &&
+    !decision.needsClarification &&
+    decision.resolvedPart
+  ) {
+    return "Customer reply points to " + decision.resolvedPart + ".";
   }
-  if (needsClarification(q, matches)) {
+  if (decision.needsClarification) {
     return uniqueParts.length + " matching parts. One detail to confirm.";
   }
   if (uniqueParts.length === 1) {
@@ -283,6 +281,7 @@ function emptyHeadline(q: Quote, matches: Match[]) {
 
 function emptySummary(q: Quote, matches: Match[]) {
   const uniqueParts = [...new Set(matches.map((m) => m.part))];
+  const decision = confirmationDecision(q, matches);
   if (q.delivery) {
     return "Open the prepared draft or ask Copilot to double-check any quote detail.";
   }
@@ -294,15 +293,19 @@ function emptySummary(q: Quote, matches: Match[]) {
       ? "Verify today’s supplier cost to calculate a suggested selling price."
       : "Review the suggested unit price, adjust if needed, and approve the quote.";
   }
-  if (q.replies.length > 0 && !needsClarification(q, matches)) {
+  if (
+    q.replies.length > 0 &&
+    !decision.needsClarification &&
+    decision.eligibleMatchIds.length > 0
+  ) {
     return "Review the customer’s choice with its source before adding a quote line.";
   }
-  if (q.clarification && needsClarification(q, matches)) {
+  if (q.clarification && (decision.needsClarification || !q.replies.length)) {
     return q.replies.length
       ? "The latest reply still leaves multiple candidates open. Check for another customer reply or follow up."
       : "Clarification drafted. Check for the customer’s reply when it arrives.";
   }
-  if (needsClarification(q, matches)) {
+  if (decision.needsClarification) {
     return "Compare the source-backed matches, check what is missing, or draft a clarification.";
   }
   if (uniqueParts.length === 1) {
@@ -570,6 +573,10 @@ function Transcript({
 function Agent() {
   const { q, matches, open } = useScene();
   const [error, setError] = useState("");
+  const decision = useMemo(
+    () => confirmationDecision(q, matches),
+    [q, matches],
+  );
   const context = useMemo(
     () => ({
       quoteId: q.id,
@@ -584,8 +591,11 @@ function Agent() {
       quotedUnitCents: q.priceCents,
       markupPercent: q.markup,
       candidates: matches,
+      needsClarification: decision.needsClarification,
+      resolvedPart: decision.resolvedPart,
+      eligibleMatchIds: decision.eligibleMatchIds,
     }),
-    [q, matches],
+    [q, matches, decision],
   );
   useAgentContext({
     description:
@@ -634,7 +644,10 @@ function Agent() {
   );
 
   const replyNamesOnePart =
-    q.replies.length > 0 && !q.confirmed && !needsClarification(q, matches);
+    q.replies.length > 0 &&
+    !q.confirmed &&
+    !decision.needsClarification &&
+    decision.eligibleMatchIds.length > 0;
   const hasMatches = matches.length > 0;
 
   useConfigureSuggestions(
