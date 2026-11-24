@@ -33,9 +33,9 @@ import { RecordImport } from "./records";
 import { api, readableDate, type Workspace } from "@/lib/client";
 import {
   clarificationText,
+  confirmationDecision,
   matchesFor,
   money,
-  needsClarification,
   quoteNo,
   stateName,
   type Attachment,
@@ -346,7 +346,13 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
     [q, data.records],
   );
   const uniqueParts = [...new Set(matches.map((m) => m.part))].length;
-  const unresolved = needsClarification(q, matches);
+  const decision = useMemo(
+    () => confirmationDecision(q, matches),
+    [q, matches],
+  );
+  const unresolved =
+    decision.needsClarification ||
+    (q.replies.length > 0 && !decision.eligibleMatchIds.length);
   const state = stateName(q);
   const photo = q.files.find((f) => f.mime.startsWith("image/")) ?? null;
   const otherFiles = q.files.filter((f) => f !== photo);
@@ -917,41 +923,40 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
           )}
           {panel === "sources" && (
             <div className="stack">
-              {q.replies.length > 0 && (
-                <div className="reply">
+              {q.replies.map((r) => (
+                <div className="reply" key={r.id}>
                   <b>Customer reply</b>
-                  <p>{q.replies.at(-1)?.text}</p>
-                </div>
-              )}
-              {matches.map((m) => (
-                <div className="sourcecard" key={m.id}>
-                  <b>{m.part}</b>
-                  <p>{m.specs}</p>
-                  <div className="actions">
-                    <a href={m.url} target="_blank" rel="noreferrer">
-                      {m.source} ↗
-                    </a>
-                    {m.catalogUrl !== m.url && m.catalogUrl && (
-                      <a href={m.catalogUrl} target="_blank" rel="noreferrer">
-                        Watlow catalog ↗
-                      </a>
-                    )}
-                  </div>
-                  <Button
-                    disabled={
-                      busy ||
-                      !!q.confirmed ||
-                      unresolved ||
-                      (!!q.clarification && !q.replies.length)
-                    }
-                    onClick={() => confirm(m.id)}
-                  >
-                    {q.confirmed?.id === m.id
-                      ? "Confirmed"
-                      : "Confirm " + m.part}
-                  </Button>
+                  <p className="preserve">{r.text}</p>
                 </div>
               ))}
+              {matches.map((m) => {
+                const eligible =
+                  !q.confirmed && decision.eligibleMatchIds.includes(m.id);
+                return (
+                  <div className="sourcecard" key={m.id}>
+                    <b>{m.part}</b>
+                    <p>{m.specs}</p>
+                    <div className="actions">
+                      <a href={m.url} target="_blank" rel="noreferrer">
+                        {m.source} ↗
+                      </a>
+                      {m.catalogUrl !== m.url && m.catalogUrl && (
+                        <a href={m.catalogUrl} target="_blank" rel="noreferrer">
+                          Watlow catalog ↗
+                        </a>
+                      )}
+                    </div>
+                    <Button
+                      disabled={busy || !eligible}
+                      onClick={() => confirm(m.id)}
+                    >
+                      {q.confirmed?.id === m.id
+                        ? "Confirmed"
+                        : "Confirm " + m.part}
+                    </Button>
+                  </div>
+                );
+              })}
               {!matches.length && (
                 <p>
                   No matching source found. Import an original order or request
