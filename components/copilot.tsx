@@ -464,40 +464,45 @@ function Transcript({
               {activity}
             </div>
           )}
-          <div className="quick-actions">
-            <Button
-              size="sm"
-              variant="outline"
-              className="quick primary-quick"
-              disabled={busy}
-              onClick={nextStep}
-            >
-              {q.confirmed ? (
-                <FileCheck2 size={14} />
-              ) : q.clarification && !q.replies.length ? (
-                <MessageSquare size={14} />
-              ) : (
-                <PencilLine size={14} />
-              )}
-              {nextLabel}
-            </Button>
-            {suggestions.map((s, i) => (
+          <div className="quick-bar" aria-label="Suggested next steps">
+            <span className="quick-label">Next steps</span>
+            <div className="quick-actions">
               <Button
-                key={s.title}
                 size="sm"
-                variant="ghost"
-                className="quick"
-                disabled={isRunning || (!onSelectSuggestion && !onSubmitMessage)}
-                onClick={() => runSuggestion(s, i)}
+                variant="default"
+                className="quick primary-quick"
+                disabled={busy}
+                onClick={nextStep}
               >
-                {s.title.toLowerCase().includes("missing") ? (
-                  <FileSearch size={14} />
+                {q.confirmed ? (
+                  <FileCheck2 size={15} />
+                ) : q.clarification && !q.replies.length ? (
+                  <MessageSquare size={15} />
                 ) : (
-                  <Sparkles size={14} />
+                  <PencilLine size={15} />
                 )}
-                {s.title}
+                {nextLabel}
               </Button>
-            ))}
+              {suggestions.map((s, i) => (
+                <Button
+                  key={s.title}
+                  size="sm"
+                  variant="outline"
+                  className="quick secondary-quick"
+                  disabled={
+                    isRunning || (!onSelectSuggestion && !onSubmitMessage)
+                  }
+                  onClick={() => runSuggestion(s, i)}
+                >
+                  {s.title.toLowerCase().includes("missing") ? (
+                    <FileSearch size={15} />
+                  ) : (
+                    <Sparkles size={15} />
+                  )}
+                  {s.title}
+                </Button>
+              ))}
+            </div>
           </div>
           <form
             className="compose-box"
@@ -515,7 +520,7 @@ function Transcript({
               rows={1}
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder="Ask about this quote…"
+              placeholder="Or ask Quote Copilot anything about this quote…"
               onKeyDown={(e) => {
                 if (
                   e.key === "Enter" &&
