@@ -56,6 +56,8 @@ import {
 import { readableDate } from "@/lib/client";
 import { Button } from "./ui/button";
 import { BlurFade } from "./ui/blur-fade";
+import { BorderBeam } from "./ui/border-beam";
+import { ShineBorder } from "./ui/shine-border";
 
 export type CopilotProps = {
   q: Quote;
@@ -623,6 +625,7 @@ function ReviewPart({
   result?: unknown;
 }) {
   const { q, matches, busy, confirm } = useScene();
+  const reduceMotion = useReducedMotion();
   const [localOutcome, setLocalOutcome] = useState<ReviewPartSnapshot | null>(
     null,
   );
@@ -737,6 +740,14 @@ function ReviewPart({
       className="inline-card review-card"
       data-approval-state={respond ? "pending" : "stale"}
     >
+      {respond && !reduceMotion && (
+        <ShineBorder
+          aria-hidden="true"
+          className="approval-shine"
+          duration={5}
+          shineColor={["#b08233", "#f2cd67"]}
+        />
+      )}
       <div className="review-head">
         <b>{m.part}</b>
         <span>
@@ -912,6 +923,8 @@ function Transcript({
 }: CopilotChatViewProps) {
   const { q, matches, busy, modelLabel, activity, nextLabel, nextStep } =
     useScene();
+  const reduceMotion = useReducedMotion();
+  const responding = Boolean(isRunning && !isConnecting);
   const {
     draft,
     setDraft,
@@ -1056,6 +1069,9 @@ function Transcript({
                 </span>
                 <h3>{emptyHeadline(q, matches)}</h3>
                 <p>{emptySummary(q, matches)}</p>
+                {!q.confirmed && matches.length > 0 && matches.length <= 2 && (
+                  <SourceCards matches={matches} />
+                )}
               </div>
             </Reveal>
           ) : (
@@ -1156,6 +1172,7 @@ function Transcript({
           </div>
           <form
             className="compose-box"
+            data-responding={responding}
             onSubmit={(e) => {
               e.preventDefault();
               send(draft);
@@ -1164,6 +1181,16 @@ function Transcript({
             <label className="sr-only" htmlFor="copilot-input">
               Message Quote Copilot
             </label>
+            {responding && !reduceMotion && (
+              <span className="response-beam" aria-hidden="true">
+                <BorderBeam
+                  size={100}
+                  duration={7}
+                  colorFrom="#a33138"
+                  colorTo="#e2b851"
+                />
+              </span>
+            )}
             <textarea
               id="copilot-input"
               ref={box}
@@ -1182,7 +1209,7 @@ function Transcript({
                 }
               }}
             />
-            {isRunning ? (
+            {responding ? (
               <button
                 type="button"
                 className="send-control"
@@ -1208,6 +1235,9 @@ function Transcript({
             <span>
               <i />
               {modelLabel}
+              <span role="status" aria-live="polite">
+                {responding ? " · Responding…" : ""}
+              </span>
             </span>
             <span>Shift + Enter for a new line</span>
           </div>
