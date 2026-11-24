@@ -53,10 +53,51 @@ Consult the official guide for each feature and check the installed package type
 | Behavior | Implementation | Guide |
 | --- | --- | --- |
 | Stream quote conversations through the built-in agent | app/api/copilotkit/[[...slug]]/route.ts | [Next.js quickstart](https://docs.copilotkit.ai/quickstart) |
+| Persist per-quote threads and runs across restarts | lib/chat-runner.ts, lib/store.ts | [Agent runner](https://docs.copilotkit.ai/backend/agent-runner) |
 | Give the agent the active request, candidate sources, replies and owner-reviewed pricing | components/copilot.tsx, useAgentContext | [Read-only context](https://docs.copilotkit.ai/shared-state/agent-readonly) |
 | Open the actual clarification, source or price review from conversation | open_review, useFrontendTool | [Frontend tools](https://docs.copilotkit.ai/frontend-tools) |
-| Render cited matches inside a response | compare_parts, useComponent | [Components as tools](https://docs.copilotkit.ai/generative-ui/tool-based) |
+| Render cited matches with preserved historical snapshots | compare_parts, useFrontendTool | [Frontend tools](https://docs.copilotkit.ai/frontend-tools) |
+| Search customer history and catalog server-side per quote | search_quote_sources, lib/search.ts | [Backend tools](https://docs.copilotkit.ai/backend/tools) |
 | Ask the owner to confirm a sourced part in the conversation | review_part, useHumanInTheLoop | [Human in the loop](https://docs.copilotkit.ai/human-in-the-loop) |
+
+## Durable per-quote chat history
+
+Each quote uses its quote UUID as the CopilotKit `threadId`. Conversations are persisted automatically on the server via `DurableQuoteAgentRunner` (`lib/chat-runner.ts`) and restored read-only when a quote is reopened from the queue.
+
+### Storage and configuration
+
+- **Hosted (Vercel + Neon Postgres):** Uses `DATABASE_URL` or `POSTGRES_URL`. If hosted storage is missing or unreachable, `/api/desk` and `/api/copilotkit` return HTTP `503` with a recoverable error banner and preserve any unsent draft message in the composer (no silent filesystem or memory fallback).
+- **Local development:** Uses durable SQLite under `QUOTE_DATA_DIR` (defaults to `.quote-desk/quotes.sqlite`). You can also set `DATABASE_URL` (or `POSTGRES_URL`) in `.env.local` to point a local app process at a dedicated Neon development database.
+- **Dedicated Neon test database:** Set `QUOTE_TEST_DATABASE_URL` to a dedicated Neon test branch or database (never production) before running `npm test` or `npx playwright test tests/persistence.spec.ts`.
+
+### Schema changes (`lib/store.ts`)
+
+Both Postgres/Neon and SQLite automatically create two tables alongside `quotes`, `records`, `files`, and `drafts`:
+
+- `chat_threads`:
+  - `thread_id TEXT PRIMARY KEY` (quote UUID)
+  - `owner_id TEXT NOT NULL`
+  - `agent_id TEXT NOT NULL DEFAULT 'default'`
+  - `messages_json TEXT NOT NULL` (ordered AG-UI message history including tool calls and tool results)
+  - `version INTEGER NOT NULL DEFAULT 0` (optimistic concurrency lock for multi-tab safety)
+  - `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL`
+- `chat_runs`:
+  - `seq SERIAL / INTEGER PRIMARY KEY AUTOINCREMENT`
+  - `run_id TEXT NOT NULL`, `thread_id TEXT NOT NULL`, `parent_run_id TEXT`, `agent_id TEXT NOT NULL DEFAULT 'default'`
+  - `status TEXT NOT NULL` (`completed` or `stopped`)
+  - `events_json TEXT NOT NULL`
+  - `created_at TEXT NOT NULL`
+  - `UNIQUE (thread_id, run_id)` and index `idx_chat_runs_thread_seq (thread_id, seq)`
+
+### Manual restart test
+
+1. Start Quote Desk (`npm run dev` or a Vercel preview deployment backed by Neon) and open any quote from **Quote queue**.
+2. In chat, send a unique nickname that is not in the quote title or notes, e.g.: `The internal job nickname for this quote is Copper Finch 7K42.` Wait for the copilot's reply to finish.
+3. Stop the server completely (`Ctrl+C`) and close the browser tab (or redeploy on Vercel).
+4. Start the server again against the same database, open a fresh browser tab, and reopen the same quote from **Quote queue**.
+5. Confirm the earlier turns appear once in order without triggering a new model reply.
+6. Ask: `What internal job nickname did I give you for this quote?` Confirm the copilot returns `Copper Finch 7K42`.
+7. Open a different quote from the queue and confirm the nickname does not appear in its transcript or when asked.
 
 The right panel also derives next steps directly from quote state, so owner review works offline. The agent can propose and open reviews. Current cost, selling price and approval stay in the domain workflow, with revision checks on every quote update. Extend the API and matching rules in lib/domain.ts and app/api/desk/route.ts. Use lib/outlook.ts for Graph, lib/pdf.ts for branding, and lib/extract.ts for source extraction.
 

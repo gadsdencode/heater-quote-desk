@@ -1,6 +1,13 @@
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 
+const port = Number(process.env.PORT || 3188);
+
+// Instrumentation only: records inference count & raw outbound message arrays for test assertions.
+// Never used to answer prompts — every reply is computed strictly from the current HTTP request.
+let inferenceCalls = 0;
+let recordedRequests = [];
+
 function messageText(content) {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -9,6 +16,27 @@ function messageText(content) {
       .join(" ");
   }
   return "";
+}
+
+function extractNicknameFromMessage(text) {
+  const patterns = [
+    /internal job nickname(?:\s+for\s+this\s+quote)?\s*(?:is|:)\s*[“"']?([A-Za-z0-9][A-Za-z0-9 -]{2,48}?)[”"']?(?:[.!?\n]|$)/i,
+    /job nickname(?:\s+for\s+this\s+quote)?\s*(?:is|:)\s*[“"']?([A-Za-z0-9][A-Za-z0-9 -]{2,48}?)[”"']?(?:[.!?\n]|$)/i,
+    /nickname\s+(?:is|:)\s*[“"']?([A-Za-z0-9][A-Za-z0-9 -]{2,48}?)[”"']?(?:[.!?\n]|$)/i,
+  ];
+  for (const re of patterns) {
+    const match = text.match(re);
+    if (match?.[1]) return match[1].trim();
+  }
+  return null;
+}
+
+function isNicknameRecallQuestion(text) {
+  return /\bwhat\b.*\bnickname\b/i.test(text);
+}
+
+function isNicknameStatement(text) {
+  return !isNicknameRecallQuestion(text) && extractNicknameFromMessage(text) !== null;
 }
 
 function buildSearchArgs(userText) {
@@ -51,6 +79,9 @@ function buildSearchArgs(userText) {
 function isSearchPrompt(userText) {
   if (userText.includes("Compare the candidate parts")) return false;
   if (userText.includes("Use review_part to show the owner")) return false;
+  if (isNicknameRecallQuestion(userText) || isNicknameStatement(userText)) {
+    return false;
+  }
   return (
     /\b(?:did we sell|search|find|look\s*up|other orders?|prior orders?|order history|approved quotes?|catalog|catalogue|handwritten|another\b|sold\b|history|records?|480\s*v|120\s*v|immersion)\b/i.test(
       userText,
@@ -99,6 +130,23 @@ function summarizeSearchToolResult(rawContent) {
 // Only the inference server is simulated. Requests, CopilotKit tools and the UI are real.
 const server = createServer(async (req, res) => {
   if (req.url === "/health") return void res.end("ready");
+  if (req.method === "GET" && req.url === "/stats") {
+    return void res
+      .writeHead(200, { "Content-Type": "application/json" })
+      .end(
+        JSON.stringify({
+          inferenceCalls,
+          requests: recordedRequests,
+        }),
+      );
+  }
+  if (req.method === "POST" && req.url === "/reset-stats") {
+    inferenceCalls = 0;
+    recordedRequests = [];
+    return void res
+      .writeHead(200, { "Content-Type": "application/json" })
+      .end(JSON.stringify({ ok: true }));
+  }
   if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
     return void res.writeHead(404).end();
   }
@@ -111,6 +159,14 @@ const server = createServer(async (req, res) => {
   ) {
     return void res.writeHead(401).end("Expected this server's model and key.");
   }
+
+  inferenceCalls += 1;
+  recordedRequests.push({
+    timestamp: new Date().toISOString(),
+    stream: Boolean(request.stream),
+    messages: request.messages,
+  });
+
   const context = JSON.stringify(request.messages);
   if (!request.stream) {
     if (
@@ -213,12 +269,42 @@ const server = createServer(async (req, res) => {
         : "The owner reviewed the result.";
     emit({ role: "assistant", content: reply });
     emit({}, "stop");
+  } else if (isNicknameRecallQuestion(lastUserText)) {
+    // Strictly inspect earlier owner (role === "user") messages in THIS outbound request only.
+    let recalled = null;
+    for (let i = 0; i < lastUserIdx; i++) {
+      const m = request.messages[i];
+      if (m.role !== "user") continue;
+      const found = extractNicknameFromMessage(messageText(m.content));
+      if (found) recalled = found;
+    }
+    const reply = recalled
+      ? `The internal job nickname you gave me for this quote is ${recalled}.`
+      : "You have not given me an internal job nickname for this quote.";
+    emit({ role: "assistant", content: reply });
+    emit({}, "stop");
+  } else if (isNicknameStatement(lastUserText)) {
+    emit({
+      role: "assistant",
+      content:
+        "Understood — I have noted that internal job nickname for this quote conversation.",
+    });
+    emit({}, "stop");
+  } else if (/^\s*note\s+for\s+this\s+quote\s*:/i.test(lastUserText)) {
+    emit({
+      role: "assistant",
+      content: `Acknowledged: ${lastUserText.replace(/^\s*note\s+for\s+this\s+quote\s*:\s*/i, "").trim()}`,
+    });
+    emit({}, "stop");
   } else {
     let tool;
     let args;
     if (lastUserText.includes("Use review_part to show the owner")) {
       tool = "review_part";
-      args = JSON.stringify({ matchId: "history-NLM-1086" });
+      const explicitMatch = lastUserText.match(/matchId=([A-Za-z0-9._-]+)/);
+      args = JSON.stringify({
+        matchId: explicitMatch ? explicitMatch[1] : "history-NLM-1086",
+      });
     } else if (isSearchPrompt(lastUserText)) {
       tool = "search_quote_sources";
       args = JSON.stringify(buildSearchArgs(lastUserText));
@@ -241,4 +327,4 @@ const server = createServer(async (req, res) => {
   }
   res.end("data: [DONE]\n\n");
 });
-server.listen(3188, "127.0.0.1");
+server.listen(port, "127.0.0.1");
