@@ -3,6 +3,7 @@ export type Workspace = {
   quotes: Quote[];
   records: RecordItem[];
   ai: boolean;
+  modelLabel: string | null;
   outlook: boolean;
   account: boolean;
 };

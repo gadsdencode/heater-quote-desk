@@ -209,6 +209,22 @@ function partsIdentifiedBy(text: string, matches: Match[]) {
   ].flatMap((hit) => byLength.get(hit[1]) ?? []);
   return [...new Set([...named, ...mentioned])];
 }
+export function resolvedPartFor(q: Quote, matches: Match[]) {
+  const parts = [...new Set(matches.map((m) => m.part))];
+  if (parts.length === 1) return parts[0];
+  if (parts.length < 2) return null;
+  const intake = [q.notes, q.evidence].join(" ").toLowerCase();
+  const intakeNamed = parts.filter((part) =>
+    intake.includes(part.toLowerCase()),
+  );
+  if (intakeNamed.length === 1) return intakeNamed[0];
+  if (!q.replies.length) return null;
+  const identified = partsIdentifiedBy(
+    q.replies.map((reply) => reply.text).join("\n"),
+    matches,
+  );
+  return identified.length === 1 ? identified[0] : null;
+}
 export function needsClarification(q: Quote, matches: Match[]) {
   const parts = [...new Set(matches.map((m) => m.part))];
   if (parts.length < 2) return false;
