@@ -18,7 +18,15 @@ const server = createServer(async (req, res) => {
   }
   const context = JSON.stringify(request.messages);
   if (!request.stream) {
-    if (!context.includes("file_data")) return void res.writeHead(400).end();
+    if (
+      request.messages.some((m) => typeof m.content !== "string") ||
+      !context.includes("NLM-1041") ||
+      !context.includes("G4A87-L12")
+    ) {
+      return void res
+        .writeHead(400)
+        .end("Expected locally transcribed source text.");
+    }
     const fields = {
       customer: "Northline Molding",
       manufacturer: "Watlow",
@@ -28,7 +36,8 @@ const server = createServer(async (req, res) => {
       specs: "240 V",
       reference: "NLM-1041",
       date: "2025-11-06",
-      lastPrice: "165",
+      // A malformed model value should still resolve to the labeled historical price in the PDF.
+      lastPrice: "https://example.invalid/product",
       quantity: "2",
       title: "Molding press heaters",
       notes: "",

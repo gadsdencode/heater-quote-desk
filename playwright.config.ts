@@ -40,6 +40,7 @@ export default defineConfig({
               QUOTE_LLM_BASE_URL: "http://127.0.0.1:3188/v1",
               QUOTE_MODEL: "quote-fixture",
               QUOTE_LLM_API_KEY: "fixture-key",
+              QUOTE_LLM_INPUT: "text",
             }),
         COPILOTKIT_TELEMETRY_DISABLED: "true",
         NEXT_TELEMETRY_DISABLED: "1",

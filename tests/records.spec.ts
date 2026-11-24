@@ -18,12 +18,19 @@ test("review a batch beside each original and save corrected fields", async ({
     );
   await expect(page.locator('iframe[title="Scanned original"]')).toBeVisible();
   for (const [i, part] of ["G4A87-L12", "G6A92-L12"].entries()) {
-    if (!i && process.env.QUOTE_LIVE_AI_TEST !== "1") {
+    if (!i) {
       await page
         .getByRole("button", { name: "Extract fields with AI" })
         .click();
+      await expect(page.getByLabel("Part number", { exact: true })).toHaveValue(
+        "G4A87-L12",
+        { timeout: 45000 },
+      );
       await expect(page.getByLabel("Customer", { exact: true })).toHaveValue(
         "Northline Molding",
+      );
+      await expect(page.getByLabel("Last quoted unit price ($)")).toHaveValue(
+        "165.00",
       );
     }
     await page
