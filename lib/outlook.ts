@@ -5,12 +5,16 @@ import {
 } from "@azure/msal-node";
 import { randomUUID } from "node:crypto";
 import { cookies } from "next/headers";
-import { Problem, db, saveFile } from "./store";
+import { Problem, getDraft, saveFile, setDraft } from "./store";
 import { quoteNo, type Draft, type Quote } from "./domain";
 
 const scopes = ["Mail.ReadWrite"];
-const callback = () =>
-  (process.env.APP_ORIGIN || "http://localhost:3000") + "/api/outlook/callback";
+const appOrigin = () =>
+  process.env.APP_ORIGIN ||
+  (process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? "https://" + process.env.VERCEL_PROJECT_PRODUCTION_URL
+    : "http://localhost:3000");
+const callback = () => appOrigin() + "/api/outlook/callback";
 export const outlookConfigured = () =>
   Boolean(process.env.MS_CLIENT_ID && process.env.MS_CLIENT_SECRET);
 type Session = {
@@ -151,7 +155,7 @@ export async function readMail(id: string) {
     const full = await graph(base + "/attachments/" + encodeURIComponent(a.id));
     if (full.contentBytes)
       files.push(
-        saveFile(
+        await saveFile(
           a.name,
           a.contentType,
           Buffer.from(full.contentBytes, "base64"),
@@ -217,15 +221,11 @@ export async function prepareDraft(
       401,
     );
   const key = [mailbox, q.id, kind].join("/");
-  const table = db(),
-    prior = table.prepare("SELECT data FROM drafts WHERE key=?").get(key);
+  const prior = await getDraft(key);
   const receipt: Receipt = prior
-    ? JSON.parse(String(prior.data))
+    ? JSON.parse(prior)
     : { phase: "creating", body };
-  const persist = () =>
-    table
-      .prepare("INSERT OR REPLACE INTO drafts VALUES(?,?)")
-      .run(key, JSON.stringify(receipt));
+  const persist = () => setDraft(key, JSON.stringify(receipt));
   const marker = q.id + "-" + kind;
   const properties = [{ id: draftProperty, value: marker }];
   if (prior && receipt.phase === "creating") {
@@ -245,7 +245,7 @@ export async function prepareDraft(
       receipt.id = existing.id;
       receipt.url = existing.webLink;
       receipt.phase = "created";
-      persist();
+      await persist();
     } else if (Date.now() - (receipt.started || 0) < 60000)
       throw new Problem(
         "Outlook is still reconciling this draft. Retry in a minute.",
@@ -254,7 +254,7 @@ export async function prepareDraft(
   }
   if (receipt.phase === "creating") {
     receipt.started = Date.now();
-    persist();
+    await persist();
     const message = q.sourceId
       ? await graph(
           "messages/" + encodeURIComponent(q.sourceId) + "/createReply",
@@ -277,7 +277,7 @@ export async function prepareDraft(
     receipt.id = message.id;
     receipt.url = message.webLink;
     receipt.phase = "created";
-    persist();
+    await persist();
   }
   if (receipt.phase === "created" && pdf) {
     const path = "messages/" + encodeURIComponent(receipt.id!) + "/attachments",
@@ -295,7 +295,7 @@ export async function prepareDraft(
       });
   }
   receipt.phase = "complete";
-  persist();
+  await persist();
   return {
     id: receipt.id!,
     kind,

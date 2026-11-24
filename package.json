@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "engines": {
-    "node": "22.14.0"
+    "node": "22.x"
   },
   "scripts": {
     "dev": "node scripts/run.mjs next dev --hostname localhost",
@@ -19,6 +19,7 @@
     "@copilotkit/runtime": "1.90.2",
     "@fontsource-variable/dm-sans": "^5",
     "@fontsource/barlow-condensed": "^5",
+    "@neondatabase/serverless": "^1.2.1",
     "@radix-ui/react-slot": "^1.2.3",
     "@tesseract.js-data/eng": "1.0.0",
     "class-variance-authority": "^0.7.1",

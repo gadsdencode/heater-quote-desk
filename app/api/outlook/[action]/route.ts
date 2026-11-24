@@ -11,7 +11,13 @@ export async function GET(
     if (action === "callback") {
       await finishSignIn(new URL(req.url));
       return Response.redirect(
-        new URL("/", process.env.APP_ORIGIN || "http://localhost:3000"),
+        new URL(
+          "/",
+          process.env.APP_ORIGIN ||
+            (process.env.VERCEL_PROJECT_PRODUCTION_URL
+              ? "https://" + process.env.VERCEL_PROJECT_PRODUCTION_URL
+              : "http://localhost:3000"),
+        ),
       );
     }
     return new Response(null, { status: 404 });

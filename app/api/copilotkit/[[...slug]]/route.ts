@@ -37,6 +37,7 @@ async function dispatch(req: Request) {
     return failure(e);
   }
 }
+export const maxDuration = 60;
 export {
   dispatch as GET,
   dispatch as POST,
