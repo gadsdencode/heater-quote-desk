@@ -168,6 +168,11 @@ function Agent({ q, matches, confirm, open }: Props) {
     <div className="chat-surface">
       <CopilotChat
         threadId={q.id}
+        labels={{
+          chatInputPlaceholder: "Ask Quote Copilot about this quote…",
+          welcomeMessageText:
+            "Ask about this quote, compare prior orders, or confirm the customer’s part.",
+        }}
         onError={() =>
           setError(
             "The model server could not complete this request. Check its connection, loaded model and tool-calling support, then retry.",
