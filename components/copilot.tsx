@@ -16,11 +16,13 @@ import {
   useConfigureSuggestions,
   useFrontendTool,
   useHumanInTheLoop,
+  useRenderTool,
   type CopilotChatViewProps,
 } from "@copilotkit/react-core/v2";
 import "@copilotkit/react-core/v2/styles.css";
 import { z } from "zod";
 import {
+  AlertTriangle,
   ArrowUp,
   BookOpen,
   Check,
@@ -30,6 +32,7 @@ import {
   FileText,
   MessageSquare,
   PencilLine,
+  Search,
   Sparkles,
   Square,
   Waves,
@@ -42,6 +45,13 @@ import {
   type Match,
   type Quote,
 } from "@/lib/domain";
+import {
+  parseSearchResult,
+  searchQuoteSourcesParamsSchema,
+  type SearchEvidenceItem,
+  type SearchQuoteSourcesInput,
+} from "@/lib/search";
+import { readableDate } from "@/lib/client";
 import { Button } from "./ui/button";
 import { BlurFade } from "./ui/blur-fade";
 
@@ -161,6 +171,261 @@ function AgentLabel() {
     <div className="chat-byline">
       <HeatMark small />
       <b>Quote copilot</b>
+    </div>
+  );
+}
+
+function sourceTypeLabel(type: SearchEvidenceItem["sourceType"]): string {
+  if (type === "approved_quote") return "Approved quote";
+  if (type === "catalog") return "Watlow catalog";
+  return "Prior order";
+}
+
+function matchQualityBadge(
+  quality: SearchEvidenceItem["matchQuality"],
+): { label: string; tone: "warn" | "info" | "good" } | null {
+  switch (quality) {
+    case "conflict":
+      return { label: "Spec conflict", tone: "warn" };
+    case "clue_mismatch":
+      return { label: "Differs from clue", tone: "warn" };
+    case "incomplete_record":
+      return { label: "Incomplete record", tone: "info" };
+    case "exact_part":
+      return { label: "Exact part", tone: "good" };
+    default:
+      return null;
+  }
+}
+
+function SearchSourcesResultCard({
+  status,
+  parameters,
+  result,
+}: {
+  status: "inProgress" | "executing" | "complete";
+  parameters: Partial<SearchQuoteSourcesInput>;
+  result: string | undefined;
+}) {
+  const { open } = useScene();
+
+  if (status === "inProgress" || status === "executing") {
+    const label =
+      parameters.partNumber ||
+      parameters.query ||
+      parameters.description ||
+      "customer history and catalog";
+    return (
+      <div
+        className="inline-card search-results search-loading"
+        role="status"
+        data-search-status="searching"
+      >
+        <div className="search-head">
+          <span className="search-title">
+            <Search size={14} />
+            Searching sources for “{label}”…
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  const parsed = parseSearchResult(result);
+  if (!parsed || !parsed.ok) {
+    return (
+      <div
+        className="inline-card search-results search-error"
+        role="alert"
+        data-search-status="error"
+      >
+        <div className="search-head">
+          <span className="search-title">
+            <AlertTriangle size={15} />
+            Source search failed
+          </span>
+        </div>
+        <p className="search-message">
+          {parsed && !parsed.ok
+            ? parsed.error
+            : "Could not complete the source search. Retry or check Source library."}
+        </p>
+      </div>
+    );
+  }
+
+  const scopeBadge = parsed.fallbackUsed
+    ? "Catalog fallback"
+    : parsed.scopeRequested === "catalog"
+      ? "Watlow catalog"
+      : parsed.searchedSources.includes("catalog")
+        ? "History + catalog"
+        : "Customer history";
+
+  if (parsed.status === "no_matches" || parsed.results.length === 0) {
+    return (
+      <div
+        className="inline-card search-results search-empty"
+        data-search-status="no_matches"
+        data-customer={parsed.customer}
+        data-dataset={parsed.dataset}
+      >
+        <div className="search-head">
+          <span className="search-title">
+            <FileSearch size={15} />
+            No matching sources found
+          </span>
+          <span className="search-scope-pill">
+            {parsed.customer} · {parsed.dataset === "sample" ? "Sample" : "Live"}
+          </span>
+        </div>
+        <p className="search-message">{parsed.note}</p>
+        <p className="search-subnote">
+          Try broader clues (machine, heater type, or approximate voltage), or
+          import a scanned order in Source library.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="inline-card search-results"
+      data-search-status="matches"
+      data-customer={parsed.customer}
+      data-dataset={parsed.dataset}
+      data-fallback={parsed.fallbackUsed ? "true" : "false"}
+    >
+      <div className="search-head">
+        <span className="search-title">
+          <FileSearch size={15} />
+          Source search · {scopeBadge}
+        </span>
+        <span className="search-scope-pill">
+          {parsed.customer} · {parsed.dataset === "sample" ? "Sample" : "Live"}{" "}
+          ·{" "}
+          {parsed.truncated
+            ? `Top ${parsed.results.length} of ${parsed.totalMatches}`
+            : `${parsed.results.length} ${parsed.results.length === 1 ? "source" : "sources"}`}
+        </span>
+      </div>
+
+      <div className="search-hit-list">
+        {parsed.results.map((item) => {
+          const badge = matchQualityBadge(item.matchQuality);
+          const isCatalog = item.sourceType === "catalog";
+          return (
+            <article
+              key={item.sourceId}
+              className={
+                "search-hit" +
+                (item.matchQuality === "conflict" ? " is-conflict" : "")
+              }
+              data-source-id={item.sourceId}
+              data-source-type={item.sourceType}
+              data-match-quality={item.matchQuality}
+            >
+              <div className="search-hit-top">
+                <span className="search-type-pill">
+                  {isCatalog ? <BookOpen size={12} /> : <FileText size={12} />}
+                  {sourceTypeLabel(item.sourceType)}
+                </span>
+                {badge && (
+                  <span className={"search-quality-pill " + badge.tone}>
+                    {badge.tone === "warn" && <AlertTriangle size={11} />}
+                    {badge.label}
+                  </span>
+                )}
+                {item.date && (
+                  <span className="search-date">
+                    {readableDate(item.date)}
+                  </span>
+                )}
+              </div>
+
+              <div className="search-hit-main">
+                <strong>
+                  {item.part ? item.part : "Part number unlisted"}
+                </strong>
+                <span className="search-hit-mfg">
+                  {item.manufacturer}
+                  {item.machine ? ` · ${item.machine}` : ""}
+                </span>
+              </div>
+
+              <p className="search-hit-specs">
+                {item.specs || item.description}
+              </p>
+              <p className="search-hit-explain">{item.explanation}</p>
+
+              {item.conflicts.length > 0 && (
+                <div className="search-callout conflict">
+                  <AlertTriangle size={13} />
+                  <span>{item.conflicts.join(" · ")}</span>
+                </div>
+              )}
+
+              {item.missingSpecs.length > 0 && (
+                <p className="search-missing">
+                  Unknown / missing: {item.missingSpecs.join(", ")}
+                </p>
+              )}
+
+              <div className="search-hit-foot">
+                <a
+                  className="search-original-link"
+                  href={item.originalUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  aria-label={
+                    (isCatalog
+                      ? "Open catalog source "
+                      : "Open original source ") + item.originalLabel
+                  }
+                >
+                  {isCatalog ? <BookOpen size={13} /> : <FileText size={13} />}
+                  <span>{item.originalLabel}</span>
+                  <ExternalLink size={12} />
+                </a>
+
+                {!isCatalog &&
+                  item.manufacturerUrl &&
+                  item.catalogPage !== null && (
+                    <a
+                      className="search-secondary-link"
+                      href={item.manufacturerUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <BookOpen size={12} />
+                      <span>Watlow catalog · p. {item.catalogPage}</span>
+                      <ExternalLink size={11} />
+                    </a>
+                  )}
+
+                {item.historicalUnitPriceCents !== null && (
+                  <span className="search-price-ref">
+                    Historical price {money(item.historicalUnitPriceCents)} (ref
+                    only)
+                  </span>
+                )}
+
+                {item.inCurrentShortlist && (
+                  <button
+                    type="button"
+                    className="search-review-btn"
+                    onClick={() => open("sources")}
+                  >
+                    Open in match review
+                  </button>
+                )}
+              </div>
+            </article>
+          );
+        })}
+      </div>
+
+      <p className="search-subnote">{parsed.note}</p>
     </div>
   );
 }
@@ -611,6 +876,20 @@ function Agent() {
       render: () => <SourceCards matches={matches} />,
     },
     [matches],
+  );
+  useRenderTool(
+    {
+      name: "search_quote_sources",
+      parameters: searchQuoteSourcesParamsSchema,
+      render: ({ status, parameters, result }) => (
+        <SearchSourcesResultCard
+          status={status}
+          parameters={parameters}
+          result={result}
+        />
+      ),
+    },
+    [],
   );
   useFrontendTool(
     {

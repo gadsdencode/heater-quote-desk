@@ -307,7 +307,10 @@ export async function addRecord(r: RecordItem): Promise<RecordItem> {
     return r;
   }
   const d = await sqliteDb();
-  d.prepare("INSERT INTO records VALUES (?,?)").run(r.id, JSON.stringify(r));
+  d.prepare("INSERT OR IGNORE INTO records VALUES (?,?)").run(
+    r.id,
+    JSON.stringify(r),
+  );
   return r;
 }
 
