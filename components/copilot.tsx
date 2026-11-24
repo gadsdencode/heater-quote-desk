@@ -1,6 +1,7 @@
 "use client";
 import React, {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -11,8 +12,8 @@ import {
   CopilotChat,
   CopilotChatAssistantMessage,
   CopilotKitProvider,
+  useAgent,
   useAgentContext,
-  useComponent,
   useConfigureSuggestions,
   useFrontendTool,
   useHumanInTheLoop,
@@ -32,6 +33,7 @@ import {
   FileText,
   MessageSquare,
   PencilLine,
+  RefreshCw,
   Search,
   Sparkles,
   Square,
@@ -67,11 +69,30 @@ export type CopilotProps = {
   open: (panel: "pricing" | "clarification" | "sources") => void;
 };
 
+type ChatSessionContextValue = {
+  draft: string;
+  setDraft: React.Dispatch<React.SetStateAction<string>>;
+  historyError: string;
+  setHistoryError: React.Dispatch<React.SetStateAction<string>>;
+  retryHistory: () => void;
+  recordAttemptedSend: (text: string) => void;
+  clearAttemptedSend: () => void;
+  reportSendBlocked: (message: string) => void;
+};
+
 const SceneContext = createContext<CopilotProps | null>(null);
+const ChatSessionContext = createContext<ChatSessionContextValue | null>(null);
+
 function useScene() {
   const scene = useContext(SceneContext);
   if (!scene) throw new Error("Missing Quote Copilot workspace context.");
   return scene;
+}
+
+function useChatSession() {
+  const session = useContext(ChatSessionContext);
+  if (!session) throw new Error("Missing Quote Copilot session context.");
+  return session;
 }
 
 function HeatMark({ small = false }: { small?: boolean }) {
@@ -95,6 +116,139 @@ function Reveal({ children }: { children: React.ReactNode }) {
 
 function lengthOf(m: Match): string | null {
   return m.specs.match(/(\d+(?:\.\d+)?)\s*in long/i)?.[1] ?? null;
+}
+
+function parseJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function parseCompareSnapshot(raw: unknown): Match[] | null {
+  const obj = parseJsonObject(raw);
+  if (!obj || !Array.isArray(obj.matches)) return null;
+  const items: Match[] = [];
+  for (const candidate of obj.matches) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const rec = candidate as Record<string, unknown>;
+    if (
+      typeof rec.id !== "string" ||
+      typeof rec.part !== "string" ||
+      typeof rec.source !== "string" ||
+      typeof rec.url !== "string"
+    ) {
+      continue;
+    }
+    items.push({
+      id: rec.id,
+      part: rec.part,
+      manufacturer: typeof rec.manufacturer === "string" ? rec.manufacturer : "",
+      description: typeof rec.description === "string" ? rec.description : "",
+      specs: typeof rec.specs === "string" ? rec.specs : "",
+      source: rec.source,
+      url: rec.url,
+      lastCents: typeof rec.lastCents === "number" ? rec.lastCents : null,
+    });
+  }
+  return items;
+}
+
+type ReviewPartSnapshot = {
+  outcome: "confirmed" | "declined";
+  matchId?: string;
+  part?: string;
+  specs?: string;
+  source?: string;
+  url?: string;
+  lastCents?: number | null;
+  quantity?: number;
+};
+
+function parseReviewPartResult(raw: unknown): ReviewPartSnapshot | null {
+  const obj = parseJsonObject(raw);
+  if (!obj) return null;
+  const outcome =
+    obj.outcome === "confirmed" || typeof obj.confirmed === "string"
+      ? "confirmed"
+      : obj.outcome === "declined" || obj.cancelled === true
+        ? "declined"
+        : null;
+  if (!outcome) return null;
+  return {
+    outcome,
+    matchId: typeof obj.matchId === "string" ? obj.matchId : undefined,
+    part:
+      typeof obj.part === "string"
+        ? obj.part
+        : typeof obj.confirmed === "string"
+          ? obj.confirmed
+          : undefined,
+    specs: typeof obj.specs === "string" ? obj.specs : undefined,
+    source: typeof obj.source === "string" ? obj.source : undefined,
+    url: typeof obj.url === "string" ? obj.url : undefined,
+    lastCents:
+      typeof obj.lastCents === "number"
+        ? obj.lastCents
+        : obj.lastCents === null
+          ? null
+          : undefined,
+    quantity: typeof obj.quantity === "number" ? obj.quantity : undefined,
+  };
+}
+
+function classifyErrorMessage(
+  error: Error | undefined,
+  code: string | undefined,
+): { isConnectError: boolean; isStorageError: boolean; message: string } {
+  const raw = (error?.message ?? "").trim();
+  const lower = raw.toLowerCase();
+  const isConnectError =
+    code === "agent_connect_failed" || code === "runtime_info_fetch_failed";
+  const isStorageError =
+    lower.includes("503") ||
+    lower.includes("persistence") ||
+    lower.includes("database_url") ||
+    lower.includes("postgres_url") ||
+    lower.includes("hosted storage") ||
+    lower.includes("conversation storage") ||
+    lower.includes("could not be saved") ||
+    lower.includes("storage is unavailable");
+
+  if (isConnectError) {
+    return {
+      isConnectError: true,
+      isStorageError: true,
+      message:
+        "Could not load saved conversation history from storage. Any unsent message is preserved below — retry once storage is available.",
+    };
+  }
+  if (isStorageError) {
+    return {
+      isConnectError: false,
+      isStorageError: true,
+      message:
+        "Could not save this conversation turn to storage. Your unsent message is preserved below so you can retry safely.",
+    };
+  }
+  return {
+    isConnectError: false,
+    isStorageError: false,
+    message:
+      "The model server could not complete this request. Check its connection, loaded model and tool-calling support, then retry.",
+  };
 }
 
 export function SourceCards({ matches }: { matches: Match[] }) {
@@ -154,6 +308,11 @@ export function SourceCards({ matches }: { matches: Match[] }) {
             </div>
             <strong>{m.part}</strong>
             <span className="plate-specs">{m.specs || m.description}</span>
+            {m.lastCents !== null && (
+              <span className="plate-ref">
+                Historical price {money(m.lastCents)} (ref)
+              </span>
+            )}
             <div className="source-foot">
               {isCatalog ? <BookOpen size={14} /> : <FileText size={14} />}
               <span>{m.source}</span>
@@ -162,6 +321,28 @@ export function SourceCards({ matches }: { matches: Match[] }) {
           </a>
         );
       })}
+    </div>
+  );
+}
+
+function ComparePartsCard({
+  status,
+  result,
+}: {
+  status: "inProgress" | "executing" | "complete";
+  result?: unknown;
+}) {
+  const { matches } = useScene();
+  const snapshot = parseCompareSnapshot(result);
+  const displayed =
+    snapshot !== null
+      ? snapshot
+      : status === "complete"
+        ? matches
+        : matches;
+  return (
+    <div data-compare-snapshot={snapshot !== null ? "true" : "false"}>
+      <SourceCards matches={displayed} />
     </div>
   );
 }
@@ -434,28 +615,116 @@ function ReviewPart({
   matchId,
   respond,
   status,
+  result,
 }: {
   matchId: string;
   respond?: (args: unknown) => Promise<void> | void;
   status?: unknown;
+  result?: unknown;
 }) {
   const { q, matches, busy, confirm } = useScene();
-  const [declined, setDeclined] = useState(false);
+  const [localOutcome, setLocalOutcome] = useState<ReviewPartSnapshot | null>(
+    null,
+  );
+  const [staleNotice, setStaleNotice] = useState("");
+  const parsedResult = useMemo(() => parseReviewPartResult(result), [result]);
+  const recorded = parsedResult ?? localOutcome;
   const m = matches.find((v) => v.id === matchId);
   const decision = confirmationDecision(q, matches);
 
-  if (!m || decision.needsClarification || !decision.eligibleMatchIds.length) {
+  // Completed or declined historical outcomes always render read-only from recorded evidence.
+  if (recorded) {
+    const part = recorded.part || m?.part || matchId;
+    const specs = recorded.specs ?? m?.specs ?? "";
+    const source = recorded.source ?? m?.source ?? "";
+    const url = recorded.url ?? m?.url ?? "";
+    const lastCents =
+      recorded.lastCents !== undefined
+        ? recorded.lastCents
+        : (m?.lastCents ?? null);
+    const quantity = recorded.quantity ?? q.quantity;
+    const isCatalog = (recorded.matchId ?? matchId).startsWith("catalog-");
+    const length = specs
+      ? (specs.match(/(\d+(?:\.\d+)?)\s*in long/i)?.[1] ?? null)
+      : null;
+
     return (
-      <div className="inline-card">
-        Clarify which part the customer needs before confirming a match.
+      <div
+        className="inline-card review-card"
+        data-approval-state={recorded.outcome}
+      >
+        <div className="review-head">
+          <b>{part}</b>
+          <span>
+            {length ? length + " in · " : ""}Qty {quantity}
+          </span>
+        </div>
+        {specs && <span className="review-specs">{specs}</span>}
+        {(source || lastCents !== null) && (
+          <div className="review-meta">
+            {source && url ? (
+              <a href={url} target="_blank" rel="noreferrer">
+                {isCatalog ? <BookOpen size={13} /> : <FileText size={13} />}
+                <span>{source}</span>
+                <ExternalLink size={12} />
+              </a>
+            ) : (
+              source && <span>{source}</span>
+            )}
+            {lastCents !== null && (
+              <span className="review-ref">
+                Last quoted {money(lastCents)} (ref)
+              </span>
+            )}
+          </div>
+        )}
+        <p
+          className={
+            "review-note" + (recorded.outcome === "declined" ? " declined" : "")
+          }
+        >
+          {recorded.outcome === "confirmed"
+            ? `Owner confirmed ${part}.`
+            : `Review declined for ${part}.`}
+        </p>
       </div>
     );
   }
+
+  // Revalidate pending approvals against current quote state before allowing any action.
+  if (q.confirmed) {
+    return (
+      <div className="inline-card review-card" data-approval-state="stale">
+        <p className="review-note stale">
+          This earlier approval prompt is out of date. Quote already confirmed{" "}
+          <b>{q.confirmed.part}</b>.
+        </p>
+      </div>
+    );
+  }
+
+  if (!m || decision.needsClarification || !decision.eligibleMatchIds.length) {
+    return (
+      <div className="inline-card review-card" data-approval-state="stale">
+        <p className="review-note stale">
+          Clarify which part the customer needs before confirming a match.
+        </p>
+      </div>
+    );
+  }
+
   if (!decision.eligibleMatchIds.includes(m.id)) {
     return (
-      <div className="inline-card">
-        Customer evidence identifies <b>{decision.resolvedPart}</b>, not{" "}
-        <b>{m.part}</b>. Check the customer’s latest reply before confirming.
+      <div className="inline-card review-card" data-approval-state="stale">
+        <div className="review-head">
+          <b>{m.part}</b>
+          <span>Qty {q.quantity}</span>
+        </div>
+        <p className="review-note stale">
+          Pending approval is out of date — customer evidence identifies{" "}
+          <b>{decision.resolvedPart}</b>, not <b>{m.part}</b>. Check the
+          customer’s latest reply before confirming.
+        </p>
       </div>
     );
   }
@@ -464,7 +733,10 @@ function ReviewPart({
   const isCatalog = m.id.startsWith("catalog-");
 
   return (
-    <div className="inline-card review-card">
+    <div
+      className="inline-card review-card"
+      data-approval-state={respond ? "pending" : "stale"}
+    >
       <div className="review-head">
         <b>{m.part}</b>
         <span>
@@ -484,17 +756,46 @@ function ReviewPart({
           </span>
         )}
       </div>
-      {q.confirmed ? (
-        <p className="review-note">Owner confirmed {q.confirmed.part}.</p>
-      ) : declined ? (
-        <p className="review-note">Review declined.</p>
-      ) : respond ? (
+      {staleNotice && <p className="review-note stale">{staleNotice}</p>}
+      {respond ? (
         <div className="dialog-actions">
           <Button
             size="sm"
             disabled={busy}
             onClick={async () => {
-              if (await confirm(m.id)) await respond({ confirmed: m.part });
+              setStaleNotice("");
+              const freshDecision = confirmationDecision(q, matches);
+              if (
+                q.confirmed ||
+                freshDecision.needsClarification ||
+                !freshDecision.eligibleMatchIds.includes(m.id)
+              ) {
+                setStaleNotice(
+                  "This approval is no longer current for the latest quote state.",
+                );
+                return;
+              }
+              if (await confirm(m.id)) {
+                const payload: ReviewPartSnapshot = {
+                  outcome: "confirmed",
+                  matchId: m.id,
+                  part: m.part,
+                  specs: m.specs,
+                  source: m.source,
+                  url: m.url,
+                  lastCents: m.lastCents,
+                  quantity: q.quantity,
+                };
+                setLocalOutcome(payload);
+                await respond({
+                  ...payload,
+                  confirmed: m.part,
+                });
+              } else {
+                setStaleNotice(
+                  "Quote changed before confirmation completed. Reload and verify the current match.",
+                );
+              }
             }}
           >
             Confirm this part
@@ -504,15 +805,33 @@ function ReviewPart({
             variant="outline"
             disabled={busy}
             onClick={async () => {
-              setDeclined(true);
-              await respond({ cancelled: true });
+              setStaleNotice("");
+              const payload: ReviewPartSnapshot = {
+                outcome: "declined",
+                matchId: m.id,
+                part: m.part,
+                specs: m.specs,
+                source: m.source,
+                url: m.url,
+                lastCents: m.lastCents,
+                quantity: q.quantity,
+              };
+              setLocalOutcome(payload);
+              await respond({
+                ...payload,
+                cancelled: true,
+              });
             }}
           >
             Decline
           </Button>
         </div>
       ) : (
-        status != null && <small>{String(status)}</small>
+        <p className="review-note stale">
+          {status === "inProgress"
+            ? "Preparing approval prompt…"
+            : "This earlier approval prompt is no longer active."}
+        </p>
       )}
     </div>
   );
@@ -585,6 +904,7 @@ function emptySummary(q: Quote, matches: Match[]) {
 function Transcript({
   messages = [],
   isRunning,
+  isConnecting,
   suggestions = [],
   onSelectSuggestion,
   onSubmitMessage,
@@ -592,10 +912,26 @@ function Transcript({
 }: CopilotChatViewProps) {
   const { q, matches, busy, modelLabel, activity, nextLabel, nextStep } =
     useScene();
-  const [text, setText] = useState("");
+  const {
+    draft,
+    setDraft,
+    historyError,
+    retryHistory,
+    recordAttemptedSend,
+    clearAttemptedSend,
+    reportSendBlocked,
+  } = useChatSession();
   const log = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const follow = useRef(true);
+  const wasRunningRef = useRef(false);
+
+  useEffect(() => {
+    if (wasRunningRef.current && !isRunning) {
+      clearAttemptedSend();
+    }
+    wasRunningRef.current = Boolean(isRunning);
+  }, [isRunning, clearAttemptedSend]);
 
   type VisibleMessage = (typeof messages)[number];
   type UserMsg = Extract<VisibleMessage, { role: "user" }>;
@@ -631,10 +967,19 @@ function Transcript({
   }, [visibleMessages.length, latest, latestToolCount, isRunning]);
 
   function send(value: string) {
-    if (!value.trim() || isRunning || !onSubmitMessage) return;
+    const trimmed = value.trim();
+    if (!trimmed || isRunning) return;
+    if (historyError) {
+      reportSendBlocked(
+        "Conversation history could not be loaded. Retry loading history before sending — your message has been kept below.",
+      );
+      return;
+    }
+    if (!onSubmitMessage) return;
     follow.current = true;
-    onSubmitMessage(value.trim());
-    setText("");
+    recordAttemptedSend(trimmed);
+    setDraft("");
+    onSubmitMessage(trimmed);
     box.current?.focus();
   }
 
@@ -643,16 +988,32 @@ function Transcript({
     index: number,
   ) {
     if (isRunning) return;
+    if (historyError) {
+      reportSendBlocked(
+        "Conversation history could not be loaded. Retry loading history before sending.",
+      );
+      return;
+    }
     follow.current = true;
+    recordAttemptedSend(suggestion.message);
     if (onSelectSuggestion) onSelectSuggestion(suggestion, index);
     else send(suggestion.message);
   }
+
+  const historyState = historyError
+    ? "error"
+    : isConnecting && turns.length === 0
+      ? "loading"
+      : turns.length === 0
+        ? "empty"
+        : "loaded";
 
   return (
     <>
       <div
         className="studio-log"
         ref={log}
+        data-history-state={historyState}
         onScroll={() => {
           if (log.current) {
             const el = log.current;
@@ -667,7 +1028,26 @@ function Transcript({
             Quote conversation
             <span />
           </div>
-          {turns.length === 0 ? (
+          {historyState === "error" ? (
+            <div className="empty-stage history-error-stage" role="alert">
+              <span className="empty-kicker error-kicker">
+                <AlertTriangle size={13} />
+                History unavailable
+              </span>
+              <h3>Conversation history could not be loaded</h3>
+              <p>{historyError}</p>
+              <div className="dialog-actions">
+                <Button size="sm" variant="outline" onClick={retryHistory}>
+                  <RefreshCw size={14} />
+                  Retry loading history
+                </Button>
+              </div>
+            </div>
+          ) : historyState === "loading" ? (
+            <div className="history-loading" role="status">
+              Restoring quote conversation…
+            </div>
+          ) : turns.length === 0 ? (
             <Reveal>
               <div className="empty-stage">
                 <span className="empty-kicker">
@@ -758,7 +1138,9 @@ function Transcript({
                   variant="outline"
                   className="quick secondary-quick"
                   disabled={
-                    isRunning || (!onSelectSuggestion && !onSubmitMessage)
+                    isRunning ||
+                    Boolean(historyError) ||
+                    (!onSelectSuggestion && !onSubmitMessage)
                   }
                   onClick={() => runSuggestion(s, i)}
                 >
@@ -776,7 +1158,7 @@ function Transcript({
             className="compose-box"
             onSubmit={(e) => {
               e.preventDefault();
-              send(text);
+              send(draft);
             }}
           >
             <label className="sr-only" htmlFor="copilot-input">
@@ -786,8 +1168,8 @@ function Transcript({
               id="copilot-input"
               ref={box}
               rows={1}
-              value={text}
-              onChange={(e) => setText(e.target.value)}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
               placeholder="Or ask Quote Copilot anything about this quote…"
               onKeyDown={(e) => {
                 if (
@@ -796,7 +1178,7 @@ function Transcript({
                   !e.nativeEvent.isComposing
                 ) {
                   e.preventDefault();
-                  send(text);
+                  send(draft);
                 }
               }}
             />
@@ -814,7 +1196,7 @@ function Transcript({
               <button
                 type="submit"
                 className="send-control"
-                disabled={!text.trim() || !onSubmitMessage}
+                disabled={!draft.trim() || (!historyError && !onSubmitMessage)}
                 title="Send message"
                 aria-label="Send message"
               >
@@ -835,9 +1217,45 @@ function Transcript({
   );
 }
 
-function Agent() {
+function Agent({
+  draft,
+  setDraft,
+  retryHistory,
+}: {
+  draft: string;
+  setDraft: React.Dispatch<React.SetStateAction<string>>;
+  retryHistory: () => void;
+}) {
   const { q, matches, open } = useScene();
+  const { agent } = useAgent();
   const [error, setError] = useState("");
+  const [historyError, setHistoryError] = useState("");
+  const matchesRef = useRef(matches);
+  matchesRef.current = matches;
+
+  const pendingSendRef = useRef<{ text: string; savedCount: number } | null>(
+    null,
+  );
+
+  const recordAttemptedSend = useCallback(
+    (text: string) => {
+      setError("");
+      pendingSendRef.current = {
+        text,
+        savedCount: agent.messages.length,
+      };
+    },
+    [agent],
+  );
+
+  const clearAttemptedSend = useCallback(() => {
+    pendingSendRef.current = null;
+  }, []);
+
+  const reportSendBlocked = useCallback((message: string) => {
+    setError(message);
+  }, []);
+
   const decision = useMemo(
     () => confirmationDecision(q, matches),
     [q, matches],
@@ -867,15 +1285,20 @@ function Agent() {
       "Owner-reviewed quoting workspace. Prices use integer USD cents. Candidates are unconfirmed.",
     value: context,
   });
-  useComponent(
+  useFrontendTool(
     {
       name: "compare_parts",
       description:
         "Display the current evidence-backed product candidates and their original order or catalog sources.",
       parameters: z.object({}),
-      render: () => <SourceCards matches={matches} />,
+      handler: async () => ({
+        matches: matchesRef.current,
+      }),
+      render: ({ status, result }) => (
+        <ComparePartsCard status={status} result={result} />
+      ),
     },
-    [matches],
+    [],
   );
   useRenderTool(
     {
@@ -911,15 +1334,16 @@ function Agent() {
       description:
         "Ask the owner to confirm the one source-backed candidate identified by the latest reply. Use that candidate's exact matchId.",
       parameters: z.object({ matchId: z.string() }),
-      render: ({ args, respond, status }) => (
+      render: ({ args, respond, status, result }) => (
         <ReviewPart
           matchId={args.matchId ?? ""}
           respond={respond}
           status={status}
+          result={result}
         />
       ),
     },
-    [matches, q],
+    [],
   );
 
   const replyNamesOnePart =
@@ -962,38 +1386,117 @@ function Agent() {
     [replyNamesOnePart, hasMatches, q.confirmed],
   );
 
+  const sessionValue = useMemo<ChatSessionContextValue>(
+    () => ({
+      draft,
+      setDraft,
+      historyError,
+      setHistoryError,
+      retryHistory,
+      recordAttemptedSend,
+      clearAttemptedSend,
+      reportSendBlocked,
+    }),
+    [
+      draft,
+      setDraft,
+      historyError,
+      retryHistory,
+      recordAttemptedSend,
+      clearAttemptedSend,
+      reportSendBlocked,
+    ],
+  );
+
   return (
-    <>
+    <ChatSessionContext.Provider value={sessionValue}>
       {error && (
         <div role="alert" className="demo-error">
           <span>{error}</span>
-          <button type="button" onClick={() => setError("")}>
-            Dismiss
-          </button>
+          <div className="demo-error-actions">
+            {historyError && (
+              <button type="button" onClick={retryHistory}>
+                Retry
+              </button>
+            )}
+            <button type="button" onClick={() => setError("")}>
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
       <CopilotChat
         threadId={q.id}
         chatView={Transcript}
-        onError={() =>
-          setError(
-            "The model server could not complete this request. Check its connection, loaded model and tool-calling support, then retry.",
-          )
-        }
+        onError={(event) => {
+          const errObj =
+            event && typeof event === "object" && "error" in event
+              ? (event.error as Error | undefined)
+              : undefined;
+          const codeStr =
+            event && typeof event === "object" && "code" in event
+              ? String(event.code ?? "")
+              : undefined;
+          const classified = classifyErrorMessage(errObj, codeStr);
+          if (classified.isConnectError) {
+            setHistoryError(classified.message);
+            setError(classified.message);
+            return;
+          }
+          // Roll back any unpersisted optimistic turn and preserve the unsent draft.
+          const pending = pendingSendRef.current;
+          if (pending) {
+            pendingSendRef.current = null;
+            if (agent.messages.length > pending.savedCount) {
+              agent.setMessages(agent.messages.slice(0, pending.savedCount));
+            }
+            setDraft((prev) => (prev.trim() ? prev : pending.text));
+          }
+          setError((prev) =>
+            prev && !classified.isStorageError ? prev : classified.message,
+          );
+        }}
       />
-    </>
+    </ChatSessionContext.Provider>
   );
 }
 
 export default function Copilot(props: CopilotProps) {
+  const [connectAttempt, setConnectAttempt] = useState(0);
+  const [draftsByQuote, setDraftsByQuote] = useState<Record<string, string>>(
+    {},
+  );
+  const quoteId = props.q.id;
+  const draft = draftsByQuote[quoteId] ?? "";
+
+  const setDraft: React.Dispatch<React.SetStateAction<string>> = useCallback(
+    (action) => {
+      setDraftsByQuote((prev) => {
+        const current = prev[quoteId] ?? "";
+        const next = typeof action === "function" ? action(current) : action;
+        if (next === current) return prev;
+        return { ...prev, [quoteId]: next };
+      });
+    },
+    [quoteId],
+  );
+
+  const retryHistory = useCallback(() => {
+    setConnectAttempt((n) => n + 1);
+  }, []);
+
   return (
     <SceneContext.Provider value={props}>
       <CopilotKitProvider
-        key={props.q.id}
+        key={`${quoteId}:${connectAttempt}`}
         runtimeUrl="/api/copilotkit"
         enableInspector={false}
       >
-        <Agent />
+        <Agent
+          draft={draft}
+          setDraft={setDraft}
+          retryHistory={retryHistory}
+        />
       </CopilotKitProvider>
     </SceneContext.Provider>
   );
