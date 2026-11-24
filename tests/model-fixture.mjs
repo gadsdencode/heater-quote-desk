@@ -93,9 +93,88 @@ function buildSearchArgs(userText) {
   return args;
 }
 
+function extractAppContext(messages) {
+  for (const m of messages) {
+    if (m.role !== "system" && m.role !== "developer") continue;
+    const text = messageText(m.content);
+    const marker = text.indexOf('{"quoteId"');
+    if (marker === -1) continue;
+    const slice = text.slice(marker);
+    let depth = 0;
+    let inStr = false;
+    let escape = false;
+    for (let i = 0; i < slice.length; i++) {
+      const ch = slice[i];
+      if (inStr) {
+        if (escape) escape = false;
+        else if (ch === "\\") escape = true;
+        else if (ch === '"') inStr = false;
+      } else {
+        if (ch === '"') inStr = true;
+        else if (ch === "{") depth++;
+        else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            try {
+              return JSON.parse(slice.slice(0, i + 1));
+            } catch {
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isReviewPartPrompt(userText) {
+  return (
+    userText.includes("Use review_part to show the owner") ||
+    /\bshow me the part the customer chose\b/i.test(userText) ||
+    /\b(?:confirm the (?:part|customer['’]?s choice)|so i can confirm it)\b/i.test(
+      userText,
+    )
+  );
+}
+
+function isClarificationDraftPrompt(userText) {
+  return /\b(?:draft\s+(?:that|the|a)\s+(?:question|clarification|email|reply|message)|draft\s+clarification|open\s+(?:the\s+)?clarification\s+draft)\b/i.test(
+    userText,
+  );
+}
+
+function isPricingOpenPrompt(userText) {
+  return /\b(?:open\s+(?:the\s+)?pricing|open\s+quote\s+pricing)\b/i.test(
+    userText,
+  );
+}
+
+function isComparePrompt(userText) {
+  return (
+    userText.includes("Compare the candidate parts") ||
+    /\b(?:show\s+me\s+(?:both\s+orders|the\s+matching\s+parts?)|compare\s+the\s+(?:matching\s+parts?|matches)|both\s+orders)\b/i.test(
+      userText,
+    )
+  );
+}
+
+function isMissingInfoPrompt(userText) {
+  return /\b(?:what\s+is\s+missing|what\s+information\s+is\s+still\s+needed|what\s+pricing\s+or\s+delivery|what\s+details\s+do\s+we\s+still\s+need|what\s+do\s+we\s+need\s+to\s+ask|what\s+should\s+i\s+do\s+next)\b/i.test(
+    userText,
+  );
+}
+
 function isSearchPrompt(userText) {
-  if (userText.includes("Compare the candidate parts")) return false;
-  if (userText.includes("Use review_part to show the owner")) return false;
+  if (
+    isComparePrompt(userText) ||
+    isReviewPartPrompt(userText) ||
+    isClarificationDraftPrompt(userText) ||
+    isPricingOpenPrompt(userText) ||
+    isMissingInfoPrompt(userText)
+  ) {
+    return false;
+  }
   if (isNicknameRecallQuestion(userText) || isNicknameStatement(userText)) {
     return false;
   }
@@ -105,6 +184,67 @@ function isSearchPrompt(userText) {
     ) ||
     /\b(?:G4A87-L12|G6A92-L12|[A-Z]{2,4}-\d{3,})\b/.test(userText)
   );
+}
+
+function summarizeNextStepReply(appCtx) {
+  const candidates = Array.isArray(appCtx?.candidates) ? appCtx.candidates : [];
+  const nextBtn = appCtx?.primaryNextStepButton || "Draft clarification";
+  const partsDesc = candidates
+    .map((c) => `${c.part} (${c.source}${c.specs ? `, ${c.specs}` : ""})`)
+    .join(" and ");
+  const lengths = [
+    ...new Set(
+      candidates
+        .map((c) => c.specs?.match(/(\d+(?:\.\d+)?)\s*in long/i)?.[1])
+        .filter(Boolean),
+    ),
+  ].sort((a, b) => Number(a) - Number(b));
+  const voltages = [
+    ...new Set(
+      candidates
+        .map((c) => c.specs?.match(/(\d+)\s*V/i)?.[1])
+        .filter(Boolean),
+    ),
+  ];
+
+  if (appCtx?.confirmed) {
+    if (appCtx.confirmedCostCents === null) {
+      return `${appCtx.confirmed.part} (Qty ${appCtx.quantity}) is confirmed, and the selling price is still blank. Use ${nextBtn} to enter today's supplier unit cost.`;
+    }
+    return `${appCtx.confirmed.part} is priced. Use ${nextBtn} when ready.`;
+  }
+
+  if (appCtx?.resolvedPart && !appCtx?.needsClarification) {
+    const resolvedCandidate = candidates.find(
+      (c) => c.part === appCtx.resolvedPart,
+    );
+    const ref = resolvedCandidate?.source
+      ? ` from order ${resolvedCandidate.source}`
+      : "";
+    return `The customer's reply points to ${appCtx.resolvedPart}${ref}. Click Review the customer’s choice or ${nextBtn} to confirm this part for Qty ${appCtx.quantity} (leaving the selling price blank until current cost is confirmed).`;
+  }
+
+  const sharedVoltNote =
+    voltages.length === 1 && candidates.length > 1
+      ? ` Both prior orders (${partsDesc}) list ${voltages[0]} V.`
+      : partsDesc
+        ? ` Matching sources: ${partsDesc}.`
+        : "";
+  const lengthQuestion =
+    lengths.length === 2
+      ? ` We still need to confirm whether the customer needs the ${lengths[0]}-inch or ${lengths[1]}-inch heater.`
+      : " We still need the missing heater specifications to confirm the exact part.";
+
+  if (appCtx?.awaitingCustomerReply) {
+    const hasReplies =
+      Array.isArray(appCtx.replies) && appCtx.replies.length > 0;
+    const pendingNote = hasReplies
+      ? "The customer's latest reply still leaves the part pending identification."
+      : "A clarification draft has already been saved and we are waiting for the customer's reply.";
+    return `${pendingNote}${sharedVoltNote}${lengthQuestion} Use ${nextBtn} when a reply arrives (or View clarification draft to review the saved message).`;
+  }
+
+  return `Identification is still pending.${sharedVoltNote}${lengthQuestion} Click ${nextBtn} to open the editable clarification draft — you stay in control of editing, creating the Outlook draft, and sending it.`;
 }
 
 function summarizeSearchToolResult(rawContent) {
@@ -283,6 +423,8 @@ const server = createServer(async (req, res) => {
     );
   }
 
+  const appCtx = extractAppContext(request.messages);
+
   if (toolMessagesInTurn.length > 0) {
     const lastToolMsg = toolMessagesInTurn.at(-1);
     const toolCallId = lastToolMsg.tool_call_id;
@@ -296,10 +438,38 @@ const server = createServer(async (req, res) => {
         }
       }
     }
-    const reply =
-      calledToolName === "search_quote_sources"
-        ? summarizeSearchToolResult(messageText(lastToolMsg.content))
-        : "The owner reviewed the result.";
+    let reply = "The owner reviewed the result.";
+    if (calledToolName === "search_quote_sources") {
+      reply = summarizeSearchToolResult(messageText(lastToolMsg.content));
+    } else if (calledToolName === "open_review") {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(messageText(lastToolMsg.content));
+      } catch {}
+      if (parsed?.dialog === "Clarification draft") {
+        reply =
+          "I opened the Clarification draft dialog so you can review or edit the question, save or create the Outlook draft, and send it when ready.";
+      } else if (parsed?.dialog === "Quote pricing") {
+        reply =
+          "I opened Quote pricing so you can confirm today's supplier cost and review the selling price.";
+      } else {
+        reply =
+          "I opened Review product matches so you can inspect the original orders.";
+      }
+    } else if (calledToolName === "compare_parts") {
+      reply = summarizeNextStepReply(appCtx);
+    } else if (calledToolName === "review_part") {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(messageText(lastToolMsg.content));
+      } catch {}
+      if (parsed?.outcome === "confirmed" && parsed?.part) {
+        const qty = parsed.quantity ?? appCtx?.quantity ?? 1;
+        reply = `Confirmed ${parsed.part} (Qty ${qty}) with the new unit price left blank. Click Confirm current cost when you have today's supplier cost.`;
+      } else if (parsed?.outcome === "declined" && parsed?.part) {
+        reply = `Kept ${parsed.part} unconfirmed.`;
+      }
+    }
     emit({ role: "assistant", content: reply });
     emit({}, "stop");
   } else if (isNicknameRecallQuestion(lastUserText)) {
@@ -329,15 +499,32 @@ const server = createServer(async (req, res) => {
       content: `Acknowledged: ${lastUserText.replace(/^\s*note\s+for\s+this\s+quote\s*:\s*/i, "").trim()}`,
     });
     emit({}, "stop");
+  } else if (isMissingInfoPrompt(lastUserText)) {
+    emit({
+      role: "assistant",
+      content: summarizeNextStepReply(appCtx),
+    });
+    emit({}, "stop");
   } else {
     let tool;
     let args;
-    if (lastUserText.includes("Use review_part to show the owner")) {
+    if (isReviewPartPrompt(lastUserText)) {
       tool = "review_part";
       const explicitMatch = lastUserText.match(/matchId=([A-Za-z0-9._-]+)/);
+      const eligible = Array.isArray(appCtx?.eligibleMatchIds)
+        ? appCtx.eligibleMatchIds[0]
+        : null;
       args = JSON.stringify({
-        matchId: explicitMatch ? explicitMatch[1] : "history-NLM-1086",
+        matchId: explicitMatch
+          ? explicitMatch[1]
+          : eligible || "history-NLM-1086",
       });
+    } else if (isClarificationDraftPrompt(lastUserText)) {
+      tool = "open_review";
+      args = JSON.stringify({ panel: "clarification" });
+    } else if (isPricingOpenPrompt(lastUserText)) {
+      tool = "open_review";
+      args = JSON.stringify({ panel: "pricing" });
     } else if (isSearchPrompt(lastUserText)) {
       tool = "search_quote_sources";
       args = JSON.stringify(buildSearchArgs(lastUserText));
