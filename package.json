@@ -23,6 +23,7 @@
     "@fontsource/barlow-condensed": "^5",
     "@neondatabase/serverless": "^1.2.1",
     "@radix-ui/react-slot": "^1.2.3",
+    "@sendgrid/mail": "^8.1.6",
     "@tesseract.js-data/eng": "1.0.0",
     "better-auth": "^1.7.28",
     "class-variance-authority": "^0.7.1",
