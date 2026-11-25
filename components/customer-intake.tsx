@@ -14,6 +14,8 @@ import {
   HelpCircle,
   Image as ImageIcon,
   Layers2,
+  LogIn,
+  LogOut,
   Mail,
   MessageSquare,
   Paperclip,
@@ -30,6 +32,7 @@ import {
 } from "lucide-react";
 import { Button } from "./ui/button";
 import { Dialog } from "./dialog";
+import { ReceiptAccountOffer } from "./receipt-account-offer";
 import { SuggestionConfirmShell } from "./shared/quote-ui";
 import type { CustomerIntakeTarget } from "./customer-copilot";
 import {
@@ -37,9 +40,11 @@ import {
   fetchCustomerDraft,
   patchCustomerDraftApi,
   removeCustomerFileApi,
+  signOutAllApi,
   startNewCustomerDraftApi,
   submitCustomerDraftApi,
   uploadCustomerFileApi,
+  type ClientAuthUser,
 } from "@/lib/customer-client";
 import {
   validateDraftForSubmission,
@@ -379,14 +384,23 @@ function RequestSummaryRail({
 export function CustomerIntake({
   initialDraft,
   initialAiAvailable,
-  showOwnerSwitch = true,
+  initialUser = null,
+  initialLinkedRequestId = null,
+  publicIntakeOnly = false,
 }: {
   initialDraft: CustomerSafeDraft | null;
   initialAiAvailable: boolean;
-  showOwnerSwitch?: boolean;
+  initialUser?: ClientAuthUser | null;
+  initialLinkedRequestId?: string | null;
+  publicIntakeOnly?: boolean;
 }) {
   const [draft, setDraft] = useState<CustomerSafeDraft | null>(initialDraft);
   const [aiAvailable, setAiAvailable] = useState<boolean>(initialAiAvailable);
+  const [user, setUser] = useState<ClientAuthUser | null>(initialUser);
+  const [linkedRequestId, setLinkedRequestId] = useState<string | null>(
+    initialLinkedRequestId,
+  );
+  const [signingOut, setSigningOut] = useState(false);
   const [loading, setLoading] = useState<boolean>(!initialDraft);
   const [view, setView] = useState<ActiveView>(() => {
     if (initialDraft?.status === "submitted") return "review";
@@ -490,6 +504,9 @@ export function CustomerIntake({
       const res = await fetchCustomerDraft();
       setDraft(res.draft);
       setAiAvailable(res.aiAvailable);
+      if (res.linkedRequestId !== undefined) {
+        setLinkedRequestId(res.linkedRequestId ?? null);
+      }
       syncLocalSpecInputs(res.draft);
       if (res.draft.status === "submitted") {
         setView("review");
@@ -843,12 +860,36 @@ export function CustomerIntake({
       const res = await submitCustomerDraftApi();
       latestDraftRef.current = res.draft;
       setDraft(res.draft);
+      setLinkedRequestId(res.linkedRequestId ?? null);
       syncLocalSpecInputs(res.draft);
       setView("review");
     } catch (submitErr) {
       setErr((submitErr as Error).message);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      try {
+        window.sessionStorage.clear();
+      } catch {}
+      try {
+        for (let i = window.localStorage.length - 1; i >= 0; i--) {
+          const k = window.localStorage.key(i);
+          if (k && k.startsWith("rfq_")) {
+            window.localStorage.removeItem(k);
+          }
+        }
+      } catch {}
+      await signOutAllApi();
+    } catch {
+      // Proceed to root even if network interrupted
+    } finally {
+      window.location.assign("/");
     }
   }
 
@@ -861,6 +902,7 @@ export function CustomerIntake({
       const res = await startNewCustomerDraftApi();
       setDraft(res.draft);
       setAiAvailable(res.aiAvailable);
+      setLinkedRequestId(null);
       syncLocalSpecInputs(res.draft);
       setSpecsExpanded(false);
       setView(res.aiAvailable ? "assistant" : "details");
@@ -994,9 +1036,10 @@ export function CustomerIntake({
               variant="outline"
               disabled={busy}
               onClick={openAttachmentPicker}
+              className="rfq-attach-bar-btn"
             >
               <Paperclip size={15} />
-              Add photo or document
+              <span>Add photo or document</span>
             </Button>
           ) : (
             <Button
@@ -1009,16 +1052,44 @@ export function CustomerIntake({
               New request
             </Button>
           )}
-          {showOwnerSwitch && (
+          {user && user.emailVerified ? (
+            <>
+              {user.role === "owner" && !publicIntakeOnly ? (
+                <Button asChild size="sm" variant="outline" className="view-switch">
+                  <Link href="/owner">
+                    <ArrowLeftRight size={14} />
+                    Owner desk
+                  </Link>
+                </Button>
+              ) : (
+                <Button asChild size="sm" variant="outline" className="account-nav-btn">
+                  <Link href="/my-requests">
+                    <ClipboardList size={14} />
+                    My requests
+                  </Link>
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={signingOut}
+                onClick={() => void handleSignOut()}
+                className="account-nav-btn"
+              >
+                <LogOut size={14} />
+                {signingOut ? "Signing out…" : "Sign out"}
+              </Button>
+            </>
+          ) : (
             <Button
               asChild
               size="sm"
               variant="outline"
-              className="view-switch"
+              className="signin-header-btn"
             >
-              <Link href="/">
-                <ArrowLeftRight size={14} />
-                Owner view
+              <Link href="/sign-in">
+                <LogIn size={14} />
+                Sign in
               </Link>
             </Button>
           )}
@@ -1151,6 +1222,9 @@ export function CustomerIntake({
                     key={draft.id}
                     draft={draft}
                     busy={busy}
+                    isAuthenticatedCustomer={Boolean(
+                      user && user.role === "customer" && user.emailVerified,
+                    )}
                     onPatchDraft={patchDraft}
                     onRefreshDraft={refreshDraft}
                     onOpenControl={openControl}
@@ -1181,6 +1255,20 @@ export function CustomerIntake({
                         <strong>{receipt.contactEmail}</strong>.
                       </p>
                     </div>
+
+                    <ReceiptAccountOffer
+                      draftId={draft.id}
+                      receipt={receipt}
+                      user={user}
+                      linkedRequestId={linkedRequestId}
+                      onClaimed={({ linkedRequestId: nextLinkedId, user: nextUser }) => {
+                        setLinkedRequestId(nextLinkedId);
+                        if (nextUser) setUser(nextUser);
+                      }}
+                      onUserUpdated={(nextUser) => {
+                        setUser(nextUser);
+                      }}
+                    />
 
                     <div className="rfq-review-highlights">
                       <div className="rfq-highlight-tile">
@@ -1623,20 +1711,33 @@ export function CustomerIntake({
                                       | "customer_provided"
                                       | "customer_uncertain"
                                       | "unknown";
+                                    delete pendingPatchRef.current.voltage;
                                     if (prov === "unknown") {
+                                      const nextVoltage: TrackedField = {
+                                        value: "Unknown",
+                                        provenance: "unknown",
+                                      };
                                       setVoltageText("Unknown");
+                                      setDraft((prev) =>
+                                        prev
+                                          ? { ...prev, voltage: nextVoltage }
+                                          : prev,
+                                      );
                                       void patchDraft({
-                                        voltage: {
-                                          value: "Unknown",
-                                          provenance: "unknown",
-                                        },
+                                        voltage: nextVoltage,
                                       });
                                     } else if (voltageText.trim()) {
+                                      const nextVoltage: TrackedField = {
+                                        value: voltageText.trim(),
+                                        provenance: prov,
+                                      };
+                                      setDraft((prev) =>
+                                        prev
+                                          ? { ...prev, voltage: nextVoltage }
+                                          : prev,
+                                      );
                                       void patchDraft({
-                                        voltage: {
-                                          value: voltageText.trim(),
-                                          provenance: prov,
-                                        },
+                                        voltage: nextVoltage,
                                       });
                                     }
                                   }}

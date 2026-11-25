@@ -1,8 +1,10 @@
 import type { Metadata } from "next";
+import { getServerAuthUser } from "@/lib/auth";
 import { modelServer } from "@/lib/model-server";
-import { isPublicIntakeOnly } from "@/lib/owner-auth";
+import { isPublicIntakeOnly, isVerifiedCustomer } from "@/lib/owner-auth";
 import { getCustomerSessionFromServerCookies } from "@/lib/customer-session";
 import { toCustomerSafeDraft } from "@/lib/customer-rfq";
+import { getCustomerLinkForDraft } from "@/lib/store";
 import { CustomerIntake } from "@/components/customer-intake";
 
 export const dynamic = "force-dynamic";
@@ -14,11 +16,26 @@ export const metadata: Metadata = {
 };
 
 export default async function RequestQuotePage() {
-  let initialDraft = null;
+  const publicOnly = isPublicIntakeOnly();
+  let authUser = null;
   try {
-    const existing = await getCustomerSessionFromServerCookies();
+    authUser = await getServerAuthUser();
+  } catch {
+    // Allow guest intake to render if auth storage check throws transiently.
+  }
+
+  let initialDraft = null;
+  let initialLinkedRequestId: string | null = null;
+  try {
+    const existing = await getCustomerSessionFromServerCookies(authUser);
     if (existing) {
       initialDraft = toCustomerSafeDraft(existing.draft);
+      if (existing.draft.status === "submitted" && isVerifiedCustomer(authUser)) {
+        const link = await getCustomerLinkForDraft(existing.draft.id);
+        if (link && link.userId === authUser.id) {
+          initialLinkedRequestId = link.quoteId;
+        }
+      }
     }
   } catch {
     // Let client fetch recover cleanly if storage is temporarily unavailable.
@@ -28,7 +45,9 @@ export default async function RequestQuotePage() {
     <CustomerIntake
       initialDraft={initialDraft}
       initialAiAvailable={Boolean(modelServer())}
-      showOwnerSwitch={!isPublicIntakeOnly()}
+      initialUser={authUser}
+      initialLinkedRequestId={initialLinkedRequestId}
+      publicIntakeOnly={publicOnly}
     />
   );
 }

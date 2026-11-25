@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Workspace } from "../lib/client";
 import { matchesFor, type Attachment, type Quote, type RecordItem } from "../lib/domain";
+import { signInAsOwner, signInOwnerApi } from "./helpers/auth";
 
 test.describe("Live ICDU source-backed search", () => {
   test.skip(
@@ -15,6 +16,7 @@ test.describe("Live ICDU source-backed search", () => {
     request,
   }) => {
     test.setTimeout(150000);
+    await signInOwnerApi(request);
 
     const samplePdf = await readFile(
       join(process.cwd(), "public", "samples", "NLM-1041.pdf"),
@@ -98,7 +100,7 @@ test.describe("Live ICDU source-backed search", () => {
     const initial = matchesFor(quote, beforeDesk.records);
     expect(initial.some((m) => m.source === "RWP-4812")).toBe(false);
 
-    await page.goto("/");
+    await signInAsOwner(page);
     await page.getByRole("button", { name: "Quote queue", exact: true }).click();
     await page.getByRole("button", { name: /Redwood Press 5 Heaters/ }).click();
 

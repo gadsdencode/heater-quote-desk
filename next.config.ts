@@ -4,7 +4,11 @@ const config: NextConfig = {
   serverExternalPackages: [
     "@copilotkit/runtime",
     "@azure/msal-node",
+    "better-auth",
+    "kysely",
+    "nodemailer",
     "pdf-parse",
+    "pg",
     "tesseract.js",
   ],
   turbopack: { root: process.cwd() },

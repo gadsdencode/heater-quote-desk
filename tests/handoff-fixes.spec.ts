@@ -9,6 +9,11 @@ import {
   type ManagedProcess,
 } from "./helpers/app-process";
 import {
+  getOwnerCookieHeader,
+  signInAsOwner,
+  signInOwnerApi,
+} from "./helpers/auth";
+import {
   applyDraftPatch,
   buildCustomerReceipt,
   buildOwnerQuoteFromDraft,
@@ -79,6 +84,7 @@ async function seedReviewedRecordAt(
     lastCents: number | null;
   },
 ): Promise<RecordItem> {
+  const ownerCookie = await getOwnerCookieHeader(baseUrl);
   const bytes = await readFile(
     join(process.cwd(), "public", "samples", "NLM-1041.pdf"),
   );
@@ -90,7 +96,7 @@ async function seedReviewedRecordAt(
   );
   const uploadRes = await fetch(`${baseUrl}/api/desk`, {
     method: "POST",
-    headers: { origin: baseUrl },
+    headers: { origin: baseUrl, cookie: ownerCookie },
     body: form,
   });
   expect(uploadRes.ok).toBeTruthy();
@@ -98,7 +104,11 @@ async function seedReviewedRecordAt(
   const fileId = uploaded.url.split("/").pop()!;
   const res = await fetch(`${baseUrl}/api/desk`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", origin: baseUrl },
+    headers: {
+      "Content-Type": "application/json",
+      origin: baseUrl,
+      cookie: ownerCookie,
+    },
     body: JSON.stringify({
       action: "record",
       ...fields,
@@ -1049,6 +1059,10 @@ test.describe("Deterministic decision, measurement, and account identity rules",
 });
 
 test.describe("Customer-to-owner handoff browser E2E regressions", () => {
+  test.beforeEach(async ({ request }) => {
+    await signInOwnerApi(request);
+  });
+
   test("1. Pending OCR G4A87-L12 vs explicit 6-inch selection G6A92-L12: conflict shown, both blocked server-side, resolved cleanly via both supported workflows", async ({
     browser,
     request,
@@ -1157,7 +1171,7 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
     });
     try {
       const ownerPage = await ownerCtx.newPage();
-      await ownerPage.goto("/");
+      await signInAsOwner(ownerPage);
       await ownerPage
         .getByRole("button", { name: "Quote queue", exact: true })
         .click();
@@ -1253,7 +1267,7 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
     });
     try {
       const ownerPage = await ownerCtxB.newPage();
-      await ownerPage.goto("/");
+      await signInAsOwner(ownerPage);
       await ownerPage
         .getByRole("button", { name: "Quote queue", exact: true })
         .click();
@@ -1332,7 +1346,7 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
 
       // Owner opens quote and renders the HITL approval card for G6A92-L12.
       const ownerPage = await ctx.newPage();
-      await ownerPage.goto("/");
+      await signInAsOwner(ownerPage);
       await ownerPage
         .getByRole("button", { name: "Quote queue", exact: true })
         .click();
@@ -1494,7 +1508,7 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
 
       // Owner-facing display after reload shows "152.4 mm" and "9.525 mm".
       const ownerPage = await ctx.newPage();
-      await ownerPage.goto("/");
+      await signInAsOwner(ownerPage);
       await ownerPage.reload();
       await ownerPage
         .getByRole("button", { name: "Quote queue", exact: true })
@@ -1642,8 +1656,11 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
 
       // Verify BOTH owner lookup paths (initial shortlist & server-side searchQuoteSources)
       // find Northline Molding's NLM-ACCT-601 and exclude Northline Tooling's NLT-ACCT-602 and sample records!
+      const ownerCookieForDesk = await getOwnerCookieHeader(baseUrl);
       const deskAfterJordan: Workspace = await (
-        await fetch(`${baseUrl}/api/desk`)
+        await fetch(`${baseUrl}/api/desk`, {
+          headers: { cookie: ownerCookieForDesk },
+        })
       ).json();
       const jordanQuote = deskAfterJordan.quotes.find(
         (q) => q.email === "jordan-acct@northline.example",
@@ -1685,7 +1702,7 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
       });
       try {
         const ownerPage = await ownerCtx.newPage();
-        await ownerPage.goto(baseUrl);
+        await signInAsOwner(ownerPage, { baseUrl });
         await ownerPage
           .getByRole("button", { name: "Quote queue", exact: true })
           .click();
@@ -1797,7 +1814,9 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
       // Verify owner lookup for Morgan's Web quote finds BOTH NLM-ACCT-601 AND Jordan's approved quote (jordanRef),
       // while excluding NLT-ACCT-602!
       const deskAfterMorgan: Workspace = await (
-        await fetch(`${baseUrl}/api/desk`)
+        await fetch(`${baseUrl}/api/desk`, {
+          headers: { cookie: ownerCookieForDesk },
+        })
       ).json();
       const morganQuote = deskAfterMorgan.quotes.find(
         (q) => q.email === "morgan@northline.example",
@@ -1931,7 +1950,7 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
     });
     try {
       const ownerPage = await ownerCtxA.newPage();
-      await ownerPage.goto("/");
+      await signInAsOwner(ownerPage);
       await ownerPage
         .getByRole("button", { name: "Quote queue", exact: true })
         .click();
@@ -2059,7 +2078,7 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
     });
     try {
       const ownerPage = await ownerCtxB.newPage();
-      await ownerPage.goto("/");
+      await signInAsOwner(ownerPage);
       await ownerPage
         .getByRole("button", { name: "Quote queue", exact: true })
         .click();
@@ -2231,7 +2250,7 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
     });
     try {
       const ownerPage = await ownerCtxA.newPage();
-      await ownerPage.goto("/");
+      await signInAsOwner(ownerPage);
       await ownerPage.reload();
       await ownerPage
         .getByRole("button", { name: "Quote queue", exact: true })
@@ -2343,7 +2362,7 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
     });
     try {
       const ownerPage = await ownerCtxB.newPage();
-      await ownerPage.goto("/");
+      await signInAsOwner(ownerPage);
       await ownerPage.reload();
       await ownerPage
         .getByRole("button", { name: "Quote queue", exact: true })
@@ -2500,7 +2519,7 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
     });
     try {
       const ownerPage = await ownerCtx.newPage();
-      await ownerPage.goto("/");
+      await signInAsOwner(ownerPage);
       await ownerPage
         .getByRole("button", { name: "Quote queue", exact: true })
         .click();

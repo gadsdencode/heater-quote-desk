@@ -2989,4 +2989,285 @@ a {
     flex-direction: column;
     align-items: stretch;
   }
+  .rfq-attach-bar-btn span {
+    display: none;
+  }
+  .account-email-pill {
+    display: none;
+  }
+  .signin-header-btn,
+  .account-nav-btn {
+    padding-inline: 10px;
+    min-height: 36px;
+    font-size: 0.8rem;
+  }
+  .my-request-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .my-request-actions {
+    justify-content: flex-start;
+  }
+}
+
+/* ---------- Auth, post-submission account offer, My requests & AI history cards ---------- */
+.auth-card {
+  max-width: 480px;
+  margin: 24px auto;
+}
+.auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--wash);
+  border: 1px solid var(--rule);
+  margin-bottom: 16px;
+}
+.auth-tabs button {
+  border: 0;
+  background: transparent;
+  padding: 8px 10px;
+  border-radius: 7px;
+  font: inherit;
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--sub);
+  cursor: pointer;
+}
+.auth-tabs button.active {
+  background: #fff;
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(27, 26, 23, 0.08);
+}
+.auth-links-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.nav-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--sub);
+  text-decoration: none;
+}
+.nav-link-btn:hover {
+  color: var(--ink);
+  background: var(--wash);
+}
+.nav-link-btn.selected {
+  color: var(--ink);
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(27, 26, 23, 0.08);
+}
+.account-email-pill {
+  font-size: 12.5px;
+  color: var(--sub);
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rfq-account-offer-card {
+  border: 1.5px solid var(--gold-line);
+  background: #fffdf6;
+}
+.rfq-account-saved-card {
+  border: 1.5px solid #b7dec3;
+  background: #f5fbf7;
+}
+.rfq-account-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.rfq-account-head h4 {
+  margin: 0 0 4px;
+}
+.rfq-account-head p {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--sub);
+}
+.rfq-account-form {
+  margin-top: 8px;
+}
+.rfq-mail-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: #fff6f5;
+  border: 1px solid var(--red);
+  color: var(--red-dark);
+  font-size: 13px;
+}
+.my-requests-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.my-requests-back {
+  margin-bottom: 12px;
+}
+.my-requests-empty {
+  padding: 28px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.my-requests-empty h2 {
+  margin: 0;
+}
+.my-requests-empty p {
+  margin: 0;
+  max-width: 460px;
+  color: var(--sub);
+}
+.my-requests-list {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+.my-request-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--rule);
+}
+.my-request-row:last-child {
+  border-bottom: 0;
+}
+.my-request-main {
+  flex: 1;
+  min-width: 0;
+  text-decoration: none;
+  color: inherit;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.my-request-main h2 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--ink);
+}
+.my-request-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.my-request-ref {
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--red-dark);
+}
+.my-request-date {
+  font-size: 12.5px;
+  color: var(--sub);
+}
+.my-request-desc {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--sub);
+}
+.my-request-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--sub);
+}
+.my-request-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.rfq-history-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rfq-history-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.rfq-history-sub {
+  font-size: 12px;
+  color: var(--sub);
+}
+.rfq-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rfq-history-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--rule);
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.rfq-history-item-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rfq-history-item-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+.rfq-history-item-meta {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--sub);
+}
+.rfq-history-specs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rfq-history-item-links {
+  margin-top: 2px;
+}
+.rfq-history-footnote {
+  margin: 0;
+  font-size: 12px;
+  color: var(--sub);
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.spin {
+  animation: spin 1s linear infinite;
 }

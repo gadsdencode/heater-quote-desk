@@ -1,31 +1,14 @@
 import "server-only";
-import { createHash, timingSafeEqual } from "node:crypto";
-import { cookies } from "next/headers";
 import { guard } from "./http";
+import {
+  getAuthUserFromHeaders,
+  getServerAuthUser,
+  type AuthUser,
+} from "./auth";
 import { Problem } from "./store";
-
-export const OWNER_SESSION_COOKIE = "quote_owner_session";
-
-function sha256(value: string): Buffer {
-  return createHash("sha256").update(value, "utf8").digest();
-}
-
-function safeEqual(a: string, b: string): boolean {
-  return timingSafeEqual(sha256(a), sha256(b));
-}
 
 export function isPublicIntakeOnly(): boolean {
   return process.env.PUBLIC_INTAKE_ONLY?.trim() === "1";
-}
-
-export function configuredOwnerToken(): string {
-  return process.env.OWNER_ACCESS_TOKEN?.trim() || "";
-}
-
-function expectedOwnerCookieValue(token: string): string {
-  return createHash("sha256")
-    .update("quote-desk-owner-session:" + token, "utf8")
-    .digest("hex");
 }
 
 export function parseCookieHeader(
@@ -44,56 +27,47 @@ export function parseCookieHeader(
   return null;
 }
 
-export function isOwnerTokenValid(candidate: string | null | undefined): boolean {
-  const token = configuredOwnerToken();
-  if (!token || !candidate) return false;
-  return safeEqual(candidate.trim(), token);
+export function isVerifiedOwner(user: AuthUser | null | undefined): user is AuthUser {
+  return Boolean(user && user.emailVerified && user.role === "owner");
 }
 
-export function isOwnerCookieValid(cookieValue: string | null | undefined): boolean {
-  const token = configuredOwnerToken();
-  if (!token || !cookieValue) return false;
-  return safeEqual(cookieValue.trim(), expectedOwnerCookieValue(token));
-}
-
-export function makeOwnerCookieValue(): string {
-  const token = configuredOwnerToken();
-  if (!token) {
-    throw new Problem("Owner access token is not configured.", 503);
-  }
-  return expectedOwnerCookieValue(token);
+export function isVerifiedCustomer(user: AuthUser | null | undefined): user is AuthUser {
+  return Boolean(user && user.emailVerified && user.role === "customer");
 }
 
 export type OwnerAccessStatus =
-  | { allowed: true; mode: "open" | "token" }
-  | { allowed: false; reason: "public_only" | "sign_in_required" };
+  | { allowed: true; user: AuthUser }
+  | {
+      allowed: false;
+      reason: "public_only" | "sign_in_required" | "forbidden";
+      user?: AuthUser | null;
+    };
 
 /**
- * Checks whether the current Next.js server render has owner access.
- * - PUBLIC_INTAKE_ONLY=1 isolates a public-only deployment (blocks owner UI).
- * - OWNER_ACCESS_TOKEN requires verified owner sign-in when configured.
- * - Otherwise both Owner and Customer views are accessible for local/demo use.
+ * Checks whether the current Next.js server render has verified owner access.
+ * - PUBLIC_INTAKE_ONLY=1 disables the owner workspace completely.
+ * - Missing or unverified credentials always deny access (no open fallback).
+ * - Non-owner authenticated accounts are denied with reason "forbidden".
  */
 export async function checkOwnerPageAccess(): Promise<OwnerAccessStatus> {
   if (isPublicIntakeOnly()) {
     return { allowed: false, reason: "public_only" };
   }
-  const token = configuredOwnerToken();
-  if (!token) {
-    return { allowed: true, mode: "open" };
+  const user = await getServerAuthUser();
+  if (!user) {
+    return { allowed: false, reason: "sign_in_required" };
   }
-  const cookieVal = (await cookies()).get(OWNER_SESSION_COOKIE)?.value;
-  if (isOwnerCookieValid(cookieVal)) {
-    return { allowed: true, mode: "token" };
+  if (!isVerifiedOwner(user)) {
+    return { allowed: false, reason: "forbidden", user };
   }
-  return { allowed: false, reason: "sign_in_required" };
+  return { allowed: true, user };
 }
 
 /**
- * Enforces owner access for private owner API routes
- * (/api/desk, /api/files/[id], /api/quotes/[id]/pdf, /api/outlook/*, /api/copilotkit/*).
+ * Enforces server-verified owner authentication for private owner API routes:
+ * /api/desk, /api/files/[id], /api/quotes/[id]/pdf, /api/outlook/*, /api/copilotkit/*.
  */
-export function ownerGuard(req: Request): void {
+export async function ownerGuard(req: Request): Promise<AuthUser> {
   if (isPublicIntakeOnly()) {
     throw new Problem(
       "Owner workspace routes are disabled on public intake deployments.",
@@ -101,24 +75,12 @@ export function ownerGuard(req: Request): void {
     );
   }
   guard(req);
-  const token = configuredOwnerToken();
-  if (!token) {
-    return;
+  const user = await getAuthUserFromHeaders(req.headers);
+  if (!user) {
+    throw new Problem("Owner authentication required.", 401);
   }
-  const auth = req.headers.get("authorization") || "";
-  const bearer = auth.toLowerCase().startsWith("bearer ")
-    ? auth.slice(7).trim()
-    : null;
-  const headerToken = req.headers.get("x-owner-token")?.trim() || null;
-  if (isOwnerTokenValid(bearer) || isOwnerTokenValid(headerToken)) {
-    return;
+  if (!isVerifiedOwner(user)) {
+    throw new Problem("Owner access required.", 403);
   }
-  const cookieVal = parseCookieHeader(
-    req.headers.get("cookie"),
-    OWNER_SESSION_COOKIE,
-  );
-  if (isOwnerCookieValid(cookieVal)) {
-    return;
-  }
-  throw new Problem("Owner authentication required.", 401);
+  return user;
 }
