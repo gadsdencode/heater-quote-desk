@@ -65,11 +65,24 @@ function resolveAuthSecret(): string {
   return generated;
 }
 
+function isLocalOriginUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
 export function resolveAuthBaseUrl(): string | undefined {
   const explicit = process.env.BETTER_AUTH_URL?.trim();
-  if (explicit) return explicit.replace(/\/+$/, "");
+  if (explicit && !(isHosted() && isLocalOriginUrl(explicit))) {
+    return explicit.replace(/\/+$/, "");
+  }
   const appOrigin = process.env.APP_ORIGIN?.trim();
-  if (appOrigin) return appOrigin.replace(/\/+$/, "");
+  if (appOrigin && !(isHosted() && isLocalOriginUrl(appOrigin))) {
+    return appOrigin.replace(/\/+$/, "");
+  }
   if (process.env.VERCEL_ENV === "production" && process.env.VERCEL_PROJECT_PRODUCTION_URL) {
     return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`;
   }
@@ -85,14 +98,21 @@ function resolveTrustedOrigins(): string[] {
   const base = resolveAuthBaseUrl();
   if (base) origins.add(base);
   const appOrigin = process.env.APP_ORIGIN?.trim();
-  if (appOrigin) origins.add(appOrigin.replace(/\/+$/, ""));
+  if (appOrigin && !(isHosted() && isLocalOriginUrl(appOrigin))) {
+    origins.add(appOrigin.replace(/\/+$/, ""));
+  }
   if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
     origins.add(`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`);
+  }
+  if (process.env.VERCEL_BRANCH_URL) {
+    origins.add(`https://${process.env.VERCEL_BRANCH_URL.trim()}`);
   }
   if (process.env.VERCEL_URL) {
     origins.add(`https://${process.env.VERCEL_URL.trim()}`);
   }
-  if (!isHosted()) {
+  if (isHosted()) {
+    origins.add("https://*.vercel.app");
+  } else {
     origins.add("http://localhost:3000");
     origins.add("http://127.0.0.1:3000");
     origins.add("http://localhost:3187");
