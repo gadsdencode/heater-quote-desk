@@ -2850,7 +2850,28 @@ a {
   line-height: 1.02;
 }
 
+.view-switch {
+  text-decoration: none;
+  color: var(--ink);
+  border-color: var(--rule);
+  background: var(--paper);
+}
+.view-switch:hover {
+  background: var(--wash);
+  border-color: var(--red);
+  color: var(--red-dark);
+}
+
 @media (max-width: 720px) {
+  .bar-right {
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .view-switch {
+    padding-inline: 9px;
+    font-size: 0.78rem;
+  }
   .appbar nav {
     white-space: normal;
   }

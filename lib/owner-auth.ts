@@ -28,18 +28,6 @@ function expectedOwnerCookieValue(token: string): string {
     .digest("hex");
 }
 
-function isLoopbackHost(host: string): boolean {
-  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host.trim());
-}
-
-function isHostedUnconfiguredOwnerBlocked(host = ""): boolean {
-  if (process.env.VERCEL !== "1") return false;
-  if (configuredOwnerToken()) return false;
-  if (process.env.ALLOW_UNAUTHENTICATED_OWNER?.trim() === "1") return false;
-  if (host && isLoopbackHost(host)) return false;
-  return true;
-}
-
 export function parseCookieHeader(
   header: string | null,
   name: string,
@@ -77,26 +65,22 @@ export function makeOwnerCookieValue(): string {
 }
 
 export type OwnerAccessStatus =
-  | { allowed: true; mode: "local" | "token" }
-  | { allowed: false; reason: "public_only" | "unconfigured_hosted" | "sign_in_required" };
+  | { allowed: true; mode: "open" | "token" }
+  | { allowed: false; reason: "public_only" | "sign_in_required" };
 
 /**
- * Checks whether the current Next.js server render has verified owner access.
- * Used by app/page.tsx so the owner workspace never renders on a public-only
- * deployment or an unauthenticated hosted deployment.
+ * Checks whether the current Next.js server render has owner access.
+ * - PUBLIC_INTAKE_ONLY=1 isolates a public-only deployment (blocks owner UI).
+ * - OWNER_ACCESS_TOKEN requires verified owner sign-in when configured.
+ * - Otherwise both Owner and Customer views are accessible for local/demo use.
  */
-export async function checkOwnerPageAccess(
-  host = "",
-): Promise<OwnerAccessStatus> {
+export async function checkOwnerPageAccess(): Promise<OwnerAccessStatus> {
   if (isPublicIntakeOnly()) {
     return { allowed: false, reason: "public_only" };
   }
-  if (isHostedUnconfiguredOwnerBlocked(host)) {
-    return { allowed: false, reason: "unconfigured_hosted" };
-  }
   const token = configuredOwnerToken();
   if (!token) {
-    return { allowed: true, mode: "local" };
+    return { allowed: true, mode: "open" };
   }
   const cookieVal = (await cookies()).get(OWNER_SESSION_COOKIE)?.value;
   if (isOwnerCookieValid(cookieVal)) {
@@ -106,9 +90,8 @@ export async function checkOwnerPageAccess(
 }
 
 /**
- * Enforces verified owner access for all private owner API routes
+ * Enforces owner access for private owner API routes
  * (/api/desk, /api/files/[id], /api/quotes/[id]/pdf, /api/outlook/*, /api/copilotkit/*).
- * Same-origin checks alone never authenticate an owner when hosted publicly.
  */
 export function ownerGuard(req: Request): void {
   if (isPublicIntakeOnly()) {
@@ -118,16 +101,8 @@ export function ownerGuard(req: Request): void {
     );
   }
   guard(req);
-  const host = req.headers.get("host") || "";
-  if (isHostedUnconfiguredOwnerBlocked(host)) {
-    throw new Problem(
-      "Owner routes require OWNER_ACCESS_TOKEN on hosted deployments.",
-      403,
-    );
-  }
   const token = configuredOwnerToken();
   if (!token) {
-    // Local single-owner loopback workspace (or explicit private deployment).
     return;
   }
   const auth = req.headers.get("authorization") || "";
