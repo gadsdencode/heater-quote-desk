@@ -722,6 +722,7 @@ export function CustomerIntake({
   const acceptOcrSuggestion = useCallback(
     async (suggestion: OcrSuggestion) => {
       if (!draft) return;
+      await flushPendingPatch();
       const updatedSuggestions = draft.ocrSuggestions.map((s) =>
         s.id === suggestion.id ? { ...s, status: "accepted" as const } : s,
       );
@@ -790,7 +791,7 @@ export function CustomerIntake({
       await patchDraft(patch);
       setNotice(`Confirmed ${suggestion.label.toLowerCase()}: ${suggestion.suggestedValue}.`);
     },
-    [draft, patchDraft],
+    [draft, flushPendingPatch, patchDraft],
   );
 
   const dismissOcrSuggestion = useCallback(

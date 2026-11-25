@@ -43,7 +43,6 @@ import type {
 import { publicCatalogLookupParamsSchema } from "@/lib/customer-rfq";
 import {
   formatMeasurement,
-  measurementToInches,
   normalizeTrackedMeasurement,
 } from "@/lib/domain";
 import { Button } from "./ui/button";
@@ -344,7 +343,6 @@ function PublicCatalogCard({
 }) {
   const { draft, busy, onPatchDraft } = useCustomerScene();
   const { sendQuickReply } = useCustomerSession();
-  const [chosen, setChosen] = useState<string | null>(null);
   const recordedSeenRef = useRef<string>("");
 
   const parsed = useMemo(
@@ -386,17 +384,27 @@ function PublicCatalogCard({
     );
   }
 
-  const hasLengthChoice =
-    parsed.lengthOptions.length === 2 &&
-    draft.status === "draft" &&
-    !draft.lengthValue &&
-    chosen === null;
+  const activeSelection =
+    draft.customerSelection && draft.customerSelection.kind !== "withdrawal"
+      ? draft.customerSelection
+      : null;
+  const activeCatalogPart =
+    activeSelection &&
+    activeSelection.kind !== "confirmed_ocr" &&
+    parsed.candidates.some((c) => c.part === activeSelection.part)
+      ? activeSelection.part
+      : null;
+  const isNotSure =
+    draft.lengthValue?.provenance === "unknown" &&
+    draft.customerSelection?.kind === "withdrawal";
+  const canPickLength =
+    parsed.lengthOptions.length === 2 && draft.status === "draft";
+  const needsCustomerChoice = canPickLength && !activeCatalogPart && !isNotSure;
 
   async function pickLength(lengthIn: number | "unknown") {
     if (busy || draft.status !== "draft") return;
     const now = new Date().toISOString();
     if (lengthIn === "unknown") {
-      setChosen("unknown");
       await onPatchDraft({
         lengthValue: {
           value: "Unknown",
@@ -419,7 +427,11 @@ function PublicCatalogCard({
       return;
     }
     const matched = parsed?.candidates.find((c) => c.lengthIn === lengthIn);
-    setChosen(`${lengthIn}-inch`);
+    const isCorrection = Boolean(
+      activeSelection?.part &&
+        matched?.part &&
+        activeSelection.part !== matched.part,
+    );
     // Catalog dimensions are explicitly in inches regardless of the form's unit selector.
     await onPatchDraft({
       lengthValue: {
@@ -430,7 +442,7 @@ function PublicCatalogCard({
       },
       suggestedCatalogPart: matched?.part ?? null,
       customerSelection: {
-        kind: "explicit_choice",
+        kind: isCorrection ? "correction" : "explicit_choice",
         part: matched?.part ?? null,
         lengthIn,
         wording: `Selected ${lengthIn}-inch heater${matched ? ` (${matched.part})` : ""}`,
@@ -455,26 +467,34 @@ function PublicCatalogCard({
       <p className="rfq-catalog-note">{parsed.verificationNotice}</p>
 
       {parsed.distinguishingQuestion && (
-        <SuggestionConfirmShell active={hasLengthChoice}>
+        <SuggestionConfirmShell active={needsCustomerChoice}>
           <div className="review-head">
             <b>{parsed.distinguishingQuestion}</b>
           </div>
-          {hasLengthChoice ? (
+          {canPickLength && (
             <div className="dialog-actions">
-              {parsed.lengthOptions.map((len) => (
-                <Button
-                  key={len}
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => void pickLength(len)}
-                >
-                  {len}-inch
-                </Button>
-              ))}
+              {parsed.lengthOptions.map((len) => {
+                const candidate = parsed.candidates.find(
+                  (c) => c.lengthIn === len,
+                );
+                const selected = Boolean(
+                  candidate && activeCatalogPart === candidate.part,
+                );
+                return (
+                  <Button
+                    key={len}
+                    size="sm"
+                    variant={selected ? "default" : "outline"}
+                    disabled={busy}
+                    onClick={() => void pickLength(len)}
+                  >
+                    {len}-inch
+                  </Button>
+                );
+              })}
               <Button
                 size="sm"
-                variant="ghost"
+                variant={isNotSure ? "default" : "ghost"}
                 disabled={busy}
                 onClick={() => void pickLength("unknown")}
               >
@@ -482,14 +502,23 @@ function PublicCatalogCard({
                 I’m not sure
               </Button>
             </div>
-          ) : (
+          )}
+          {!needsCustomerChoice ? (
             <p className="review-note">
-              {chosen === "unknown" || draft.lengthValue?.provenance === "unknown"
+              {isNotSure
                 ? "Marked length as unknown — our team will verify this with you."
                 : formattedRecordedLength
                   ? `Recorded ${formattedRecordedLength} (customer provided). Our team will verify final part fit.`
                   : "Recorded in Your request."}
             </p>
+          ) : (
+            formattedRecordedLength && (
+              <p className="review-note">
+                Recorded length is {formattedRecordedLength}. Select an option
+                above to confirm which Watlow heater matches, or choose I’m not
+                sure.
+              </p>
+            )
           )}
         </SuggestionConfirmShell>
       )}
@@ -1114,8 +1143,18 @@ function CustomerAgentSurface({
           args.partNumber.trim() &&
           args.partNumber.trim() !== cur.partNumber.trim()
         ) {
-          patch.partNumber = args.partNumber.trim();
-          applied.push(`Part number: ${args.partNumber.trim()}`);
+          // Only save a model-extracted partNumber when the customer actually stated it in their message.
+          const normPart = args.partNumber
+            .trim()
+            .toUpperCase()
+            .replace(/[^A-Z0-9]+/g, "");
+          const normMsg = lastCustomerMessageRef.current
+            .toUpperCase()
+            .replace(/[^A-Z0-9]+/g, "");
+          if (normPart.length >= 3 && normMsg.includes(normPart)) {
+            patch.partNumber = args.partNumber.trim();
+            applied.push(`Part number: ${args.partNumber.trim()}`);
+          }
         }
         if (
           args.partNumberUnknown !== undefined &&
@@ -1194,35 +1233,10 @@ function CustomerAgentSurface({
               source: "Customer chat",
               recordedAt: new Date().toISOString(),
             };
-          } else if (
-            (normalizedLen.provenance === "customer_provided" ||
-              normalizedLen.provenance === "customer_confirmed") &&
-            args.suggestedCatalogPart
-          ) {
-            const existingPart = cur.customerSelection?.part ?? null;
-            // Preserve richer catalog card source when quick-reply echoes the same selection.
-            if (
-              !(
-                existingPart &&
-                existingPart === args.suggestedCatalogPart &&
-                cur.customerSelection?.kind === "explicit_choice"
-              )
-            ) {
-              patch.customerSelection = {
-                kind:
-                  existingPart && existingPart !== args.suggestedCatalogPart
-                    ? "correction"
-                    : "explicit_choice",
-                part: args.suggestedCatalogPart,
-                lengthIn: measurementToInches(normalizedLen),
-                wording:
-                  lastCustomerMessageRef.current.trim() ||
-                  `Customer chose ${formatMeasurement(normalizedLen)}`,
-                source: "Customer chat",
-                recordedAt: new Date().toISOString(),
-              };
-            }
           }
+          // Rule A: never convert a model-supplied suggestedCatalogPart + length
+          // into a customerSelection. Explicit customer choice must come from a real
+          // customer action (catalog button click, accepted OCR, or manual part entry).
         }
         const diaRaw = toTrackedField(args.diameter);
         if (diaRaw) {

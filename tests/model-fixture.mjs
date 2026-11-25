@@ -188,6 +188,26 @@ function parseCustomerQuantity(text) {
 }
 
 function buildCustomerDraftUpdateArgs(text) {
+  const suggestOnlyMatch = text.match(
+    /\bsuggest\s+only\s+(G\d[A-Z]\d{2}-[A-Z0-9]+)\b/i,
+  );
+  if (suggestOnlyMatch) {
+    return { suggestedCatalogPart: suggestOnlyMatch[1].toUpperCase() };
+  }
+
+  const suggestWithLengthMatch = text.match(
+    /\bsuggest\s+(G\d[A-Z]\d{2}-[A-Z0-9]+)\s+with\s+length\s+(4|6)\s*(?:-?\s*(?:inch(?:es)?|in\b))/i,
+  );
+  if (suggestWithLengthMatch) {
+    return {
+      length: {
+        value: `${suggestWithLengthMatch[2]} in`,
+        certainty: "confirmed",
+      },
+      suggestedCatalogPart: suggestWithLengthMatch[1].toUpperCase(),
+    };
+  }
+
   const args = {};
   const qty = parseCustomerQuantity(text);
   if (qty !== null) args.quantity = qty;
@@ -566,12 +586,18 @@ const server = createServer(async (req, res) => {
   );
 
   if (hasCustomerUpdateTool && hasPublicCatalogTool) {
+    const customerCtxPrecheck = extractCustomerContext(request.messages);
+    const uploadedNames = (
+      customerCtxPrecheck?.currentDraft?.attachments ?? []
+    ).map((a) => String(a?.name ?? ""));
+    const customerUploadedSamplePdf = uploadedNames.some((n) =>
+      /NLM-1041|NLM-1086/i.test(n),
+    );
     // Enforce zero owner-only field leakage into customer model input.
-    if (
-      /\b(?:confirmedCostCents|markupPercent|quotedUnitCents|history-NLM-|NLM-1041|NLM-1086|lastCents|search_quote_sources|review_part|compare_parts)\b/.test(
-        context,
-      )
-    ) {
+    const ownerLeakPattern = customerUploadedSamplePdf
+      ? /\b(?:confirmedCostCents|markupPercent|quotedUnitCents|history-NLM-|lastCents|search_quote_sources|review_part|compare_parts)\b/
+      : /\b(?:confirmedCostCents|markupPercent|quotedUnitCents|history-NLM-|NLM-1041|NLM-1086|lastCents|search_quote_sources|review_part|compare_parts)\b/;
+    if (ownerLeakPattern.test(context)) {
       return void res
         .writeHead(422)
         .end("Owner-only field leaked into customer model request.");

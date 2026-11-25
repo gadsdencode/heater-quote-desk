@@ -1094,6 +1094,33 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
                     </small>
                   </div>
                 )}
+              {!q.confirmed && decision.priorEvidenceItems.length > 0 && (
+                <div
+                  className="evidence-pending-ocr"
+                  data-prior-evidence="true"
+                >
+                  <b>Prior evidence (superseded)</b>
+                  <ul className="evidence-compare-list">
+                    {decision.priorEvidenceItems.map((item) => (
+                      <li key={item.id}>
+                        {item.wording}{" "}
+                        <span className="evidence-origin">({item.source})</span>
+                        {item.sourceUrl && (
+                          <div className="evidence-item-actions">
+                            <a
+                              href={item.sourceUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              Inspect original ↗
+                            </a>
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {!q.confirmed &&
                 !decision.conflict &&
                 decision.pendingOcrPartItems.length > 0 && (
