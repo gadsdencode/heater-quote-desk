@@ -156,6 +156,7 @@ export type ConfirmationDecision = {
   reason: string | null;
   conflict: EvidenceConflict | null;
   pendingOcrPartItems: PartEvidenceItem[];
+  priorEvidenceItems: PartEvidenceItem[];
 };
 
 export const money = (cents: number) =>
@@ -686,6 +687,18 @@ function validatedPartForEvidenceItem(
   return null;
 }
 
+function isLegacySyntheticSuggestionItem(item: PartEvidenceItem): boolean {
+  return (
+    item.id.startsWith("sel-catalog-") || item.id.startsWith("legacy-sel-")
+  );
+}
+
+function parseRecordedAtMs(value: string | undefined): number | null {
+  if (!value || !value.trim()) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 /**
  * Single authoritative domain decision for which candidate, if any, the owner
  * may confirm. Shared by the API, manual review dialog, Copilot approval card,
@@ -699,7 +712,10 @@ function validatedPartForEvidenceItem(
  *   that part immediately eligible when there is no conflicting evidence.
  * - Conflicting unresolved pending OCR evidence blocks confirmation of BOTH
  *   parts and explains the discrepancy in plain English until explicitly resolved.
- * - Withdrawals ("I'm not sure") and later corrections supersede earlier choices.
+ * - Withdrawals ("I'm not sure") and later corrections supersede earlier choices
+ *   in true chronological order.
+ * - Conflicting intake choices with no reliable chronological order, or an intake
+ *   selection that contradicts a firm recorded measurement, reopen for clarification.
  */
 export function confirmationDecision(
   q: Quote,
@@ -717,6 +733,7 @@ export function confirmationDecision(
       reason: "No source-backed candidate matches this quote.",
       conflict: null,
       pendingOcrPartItems: [],
+      priorEvidenceItems: [],
     };
   }
 
@@ -733,6 +750,24 @@ export function confirmationDecision(
   }
   const pendingOcrPartItems = activePendingOcr.map((x) => x.item);
 
+  // Retain explicitly superseded prior part evidence so the owner can see why a decision changed.
+  const priorEvidenceItems: PartEvidenceItem[] = [];
+  const pushPriorEvidence = (item: PartEvidenceItem) => {
+    if (!priorEvidenceItems.some((existing) => existing.id === item.id)) {
+      priorEvidenceItems.push(item);
+    }
+  };
+  for (const item of evidenceItems) {
+    if (
+      item.resolution?.status === "superseded" &&
+      (item.kind === "customer_confirmed_ocr" ||
+        item.kind === "customer_choice" ||
+        item.kind === "customer_correction")
+    ) {
+      pushPriorEvidence(item);
+    }
+  }
+
   if (q.clarification && !q.replies.length) {
     return {
       needsClarification: parts.length > 1 || activePendingOcr.length > 0,
@@ -744,6 +779,7 @@ export function confirmationDecision(
       reason: "Record the customer’s reply first.",
       conflict: null,
       pendingOcrPartItems,
+      priorEvidenceItems,
     };
   }
 
@@ -753,25 +789,37 @@ export function confirmationDecision(
   let resolvedSource: string | null = null;
   let withdrawn = false;
   let resolvedByCorrectionOrReply = false;
+  let intakeReopenReason: string | null = null;
 
   // 1. Evaluate chronological structured intake evidence (explicit choices,
   //    customer-confirmed OCR, corrections, withdrawals).
-  //    Never uses `catalog_suggestion_seen`, `pending_ocr_suggestion`, or raw prose.
-  for (const item of evidenceItems) {
+  //    Never uses `catalog_suggestion_seen`, `pending_ocr_suggestion`, legacy
+  //    suggestion fallbacks (`sel-catalog-*`, `legacy-sel-*`), or raw prose.
+  type ActiveDecisionEntry = {
+    item: PartEvidenceItem;
+    index: number;
+    part: string | null;
+    recordedAtMs: number | null;
+  };
+  const activeDecisionEntries: ActiveDecisionEntry[] = [];
+  evidenceItems.forEach((item, index) => {
     if (
       item.kind === "catalog_suggestion_seen" ||
-      item.kind === "pending_ocr_suggestion"
+      item.kind === "pending_ocr_suggestion" ||
+      item.resolution?.status === "dismissed" ||
+      item.resolution?.status === "superseded" ||
+      isLegacySyntheticSuggestionItem(item)
     ) {
-      continue;
+      return;
     }
     if (item.kind === "customer_withdrawal") {
-      resolved = null;
-      resolvedOrigin = null;
-      resolvedWording = null;
-      resolvedSource = null;
-      withdrawn = true;
-      resolvedByCorrectionOrReply = false;
-      continue;
+      activeDecisionEntries.push({
+        item,
+        index,
+        part: null,
+        recordedAtMs: parseRecordedAtMs(item.recordedAt),
+      });
+      return;
     }
     if (
       item.kind === "customer_choice" ||
@@ -780,7 +828,76 @@ export function confirmationDecision(
     ) {
       const validated = validatedPartForEvidenceItem(item, matches);
       if (validated) {
-        resolved = validated;
+        activeDecisionEntries.push({
+          item,
+          index,
+          part: validated,
+          recordedAtMs: parseRecordedAtMs(item.recordedAt),
+        });
+      }
+    }
+  });
+
+  const distinctActiveParts = new Set(
+    activeDecisionEntries
+      .map((entry) => entry.part)
+      .filter((p): p is string => Boolean(p)),
+  );
+  const hasActiveWithdrawal = activeDecisionEntries.some(
+    (entry) => entry.item.kind === "customer_withdrawal",
+  );
+  const hasConflictingActiveEntries =
+    distinctActiveParts.size > 1 ||
+    (hasActiveWithdrawal && distinctActiveParts.size > 0);
+  const allActiveEntriesHaveOrder = activeDecisionEntries.every(
+    (entry) => entry.recordedAtMs !== null,
+  );
+
+  if (hasConflictingActiveEntries && !allActiveEntriesHaveOrder) {
+    // Legacy or incomplete data has conflicting choices with no reliable chronological order:
+    // reopen for clarification instead of letting arbitrary array order win.
+    resolved = null;
+    resolvedOrigin = null;
+    resolvedWording = null;
+    resolvedSource = null;
+    withdrawn = true;
+    resolvedByCorrectionOrReply = false;
+    intakeReopenReason =
+      "Conflicting part evidence has no reliable chronological order. Clarify which part the customer needs before confirming.";
+    for (const entry of activeDecisionEntries) {
+      if (entry.part) pushPriorEvidence(entry.item);
+    }
+  } else {
+    const orderedEntries = allActiveEntriesHaveOrder
+      ? [...activeDecisionEntries].sort(
+          (a, b) =>
+            (a.recordedAtMs ?? 0) - (b.recordedAtMs ?? 0) || a.index - b.index,
+        )
+      : activeDecisionEntries;
+
+    let priorPartItem: PartEvidenceItem | null = null;
+    let priorPartValue: string | null = null;
+
+    for (const entry of orderedEntries) {
+      const { item, part } = entry;
+      if (item.kind === "customer_withdrawal") {
+        if (priorPartItem) pushPriorEvidence(priorPartItem);
+        resolved = null;
+        resolvedOrigin = null;
+        resolvedWording = null;
+        resolvedSource = null;
+        withdrawn = true;
+        resolvedByCorrectionOrReply = false;
+        priorPartItem = null;
+        priorPartValue = null;
+        continue;
+      }
+      if (part) {
+        if (priorPartItem && priorPartValue && priorPartValue !== part) {
+          pushPriorEvidence(priorPartItem);
+          resolvedByCorrectionOrReply = true;
+        }
+        resolved = part;
         resolvedOrigin = "customer_selection";
         resolvedWording = item.wording;
         resolvedSource = item.source;
@@ -788,6 +905,39 @@ export function confirmationDecision(
         if (item.kind === "customer_correction") {
           resolvedByCorrectionOrReply = true;
         }
+        priorPartItem = item;
+        priorPartValue = part;
+      }
+    }
+  }
+
+  // Defense-in-depth: if an intake selection contradicts a firm recorded length
+  // (for example, an older quote saved before manual-edit invalidation), reopen it.
+  if (resolved && resolvedOrigin === "customer_selection") {
+    const recordedLength = q.measurements?.length;
+    if (
+      recordedLength &&
+      (recordedLength.provenance === "customer_provided" ||
+        recordedLength.provenance === "customer_confirmed")
+    ) {
+      const measuredIn = measurementToInches(recordedLength);
+      const resolvedMatch = matches.find((m) => m.part === resolved);
+      const resolvedLenIn = resolvedMatch
+        ? matchLengthInches(resolvedMatch)
+        : null;
+      if (
+        measuredIn !== null &&
+        resolvedLenIn !== null &&
+        Math.abs(measuredIn - resolvedLenIn) > 0.05
+      ) {
+        resolved = null;
+        resolvedOrigin = null;
+        resolvedWording = null;
+        resolvedSource = null;
+        withdrawn = true;
+        resolvedByCorrectionOrReply = false;
+        intakeReopenReason =
+          "Recorded heater length contradicts the earlier part selection. Confirm the exact part with the customer first.";
       }
     }
   }
@@ -889,6 +1039,7 @@ export function confirmationDecision(
           conflictingItems: conflicting.map((x) => x.item),
         },
         pendingOcrPartItems,
+        priorEvidenceItems,
       };
     }
   }
@@ -908,14 +1059,16 @@ export function confirmationDecision(
         reason: null,
         conflict: null,
         pendingOcrPartItems,
+        priorEvidenceItems,
       };
     }
   }
 
   const pendingOcrReason =
-    activePendingOcr.length > 0
+    intakeReopenReason ??
+    (activePendingOcr.length > 0
       ? "Unconfirmed OCR readings cannot be confirmed on their own. Inspect the original or confirm the exact part with the customer first."
-      : "Resolve the ambiguous match with the customer first.";
+      : "Resolve the ambiguous match with the customer first.");
 
   return {
     needsClarification:
@@ -931,6 +1084,7 @@ export function confirmationDecision(
     reason: pendingOcrReason,
     conflict: null,
     pendingOcrPartItems,
+    priorEvidenceItems,
   };
 }
 
@@ -1001,6 +1155,29 @@ export type LegacyLinkedDraftSnapshot = {
   diameterValue?: TrackedMeasurementLike | null;
   suggestedCatalogPart?: string | null;
   partNumber?: string;
+  partNumberSource?: "manual" | "ocr" | null;
+  customerSelection?: {
+    kind: "explicit_choice" | "correction" | "withdrawal" | "confirmed_ocr";
+    part: string | null;
+    field?: string;
+    wording: string;
+    source: string;
+    sourceUrl?: string;
+    fileName?: string;
+    ocrSuggestionId?: string;
+    recordedAt?: string;
+  } | null;
+  selectionHistory?: Array<{
+    kind: "explicit_choice" | "correction" | "withdrawal" | "confirmed_ocr";
+    part: string | null;
+    field?: string;
+    wording: string;
+    source: string;
+    sourceUrl?: string;
+    fileName?: string;
+    ocrSuggestionId?: string;
+    recordedAt?: string;
+  }>;
   ocrSuggestions?: Array<{
     id: string;
     fileId: string;
@@ -1009,6 +1186,7 @@ export type LegacyLinkedDraftSnapshot = {
     label: string;
     suggestedValue: string;
     status: "pending" | "accepted" | "dismissed";
+    reviewedAt?: string;
   }>;
 };
 
@@ -1135,22 +1313,62 @@ export function hydrateLegacyQuote(
           normalizePartKey(p.part) ===
           normalizePartKey(linkedDraft.suggestedCatalogPart!),
       );
-      const lenProv = linkedDraft.lengthValue?.provenance;
-      if (
-        entry &&
-        (lenProv === "customer_provided" || lenProv === "customer_confirmed")
-      ) {
+      if (entry) {
+        // Legacy suggestedCatalogPart alone only proves a part was suggested, never a customer choice.
         reconstructed.push({
-          id: "legacy-sel-" + entry.part,
-          kind: "customer_choice",
+          id: "seen-" + entry.part,
+          kind: "catalog_suggestion_seen",
           part: entry.part,
-          wording: `Selected ${entry.lengthIn}-inch heater (${entry.part})`,
+          wording: `Viewed public catalog candidate ${entry.part} (${entry.lengthIn} in)`,
           source: "Watlow catalog · p. " + entry.page,
           sourceUrl: entry.url,
         });
       }
     }
-    if (linkedDraft.partNumber?.trim()) {
+
+    const rawSelections =
+      linkedDraft.selectionHistory && linkedDraft.selectionHistory.length > 0
+        ? linkedDraft.selectionHistory
+        : linkedDraft.customerSelection
+          ? [linkedDraft.customerSelection]
+          : [];
+    const representedOcrIds = new Set<string>();
+    const representedParts = new Set<string>();
+    rawSelections.forEach((sel, idx) => {
+      if (sel.ocrSuggestionId) representedOcrIds.add(sel.ocrSuggestionId);
+      if (sel.part) representedParts.add(normalizePartKey(sel.part));
+      reconstructed.push({
+        id: sel.ocrSuggestionId ? "ocr-" + sel.ocrSuggestionId : `sel-${idx + 1}`,
+        kind:
+          sel.kind === "withdrawal"
+            ? "customer_withdrawal"
+            : sel.kind === "correction"
+              ? "customer_correction"
+              : sel.kind === "confirmed_ocr"
+                ? "customer_confirmed_ocr"
+                : "customer_choice",
+        part: sel.part,
+        ...(sel.field ? { field: sel.field } : {}),
+        wording: sel.wording,
+        source: sel.source,
+        ...(sel.sourceUrl ? { sourceUrl: sel.sourceUrl } : {}),
+        ...(sel.fileName ? { fileName: sel.fileName } : {}),
+        ...(sel.recordedAt ? { recordedAt: sel.recordedAt } : {}),
+      });
+    });
+
+    const acceptedOcrParts = new Set(
+      (linkedDraft.ocrSuggestions ?? [])
+        .filter((s) => s.status === "accepted" && s.field === "partNumber")
+        .map((s) => normalizePartKey(s.suggestedValue)),
+    );
+    if (
+      linkedDraft.partNumber?.trim() &&
+      linkedDraft.partNumberSource !== "ocr" &&
+      rawSelections.length === 0 &&
+      !acceptedOcrParts.has(normalizePartKey(linkedDraft.partNumber)) &&
+      !representedParts.has(normalizePartKey(linkedDraft.partNumber))
+    ) {
       reconstructed.push({
         id: "legacy-part",
         kind: "customer_choice",
@@ -1162,6 +1380,7 @@ export function hydrateLegacyQuote(
     }
     for (const s of linkedDraft.ocrSuggestions ?? []) {
       if (s.status === "dismissed") continue;
+      if (s.status === "accepted" && representedOcrIds.has(s.id)) continue;
       const partVal =
         s.field === "partNumber" ? s.suggestedValue.trim() || null : null;
       reconstructed.push({
@@ -1179,6 +1398,7 @@ export function hydrateLegacyQuote(
             : `Unconfirmed OCR from ${s.fileName}`,
         sourceUrl: "/api/files/" + s.fileId,
         fileName: s.fileName,
+        ...(s.reviewedAt ? { recordedAt: s.reviewedAt } : {}),
       });
     }
     if (reconstructed.length > 0) {

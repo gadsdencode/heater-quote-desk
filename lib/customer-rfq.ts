@@ -3,6 +3,7 @@ import catalog from "@/data/watlow.json";
 import {
   catalogSpecs,
   formatMeasurement,
+  measurementToInches,
   normalizeTrackedMeasurement,
   toStructuredMeasurement,
   type Attachment,
@@ -31,12 +32,20 @@ export const trackedFieldSchema = z.object({
 export type TrackedField = z.infer<typeof trackedFieldSchema>;
 
 export const customerPartSelectionSchema = z.object({
-  kind: z.enum(["explicit_choice", "correction", "withdrawal"]),
+  kind: z.enum([
+    "explicit_choice",
+    "correction",
+    "withdrawal",
+    "confirmed_ocr",
+  ]),
   part: z.string().trim().max(120).nullable(),
   lengthIn: z.number().positive().max(1000).nullable().optional(),
+  field: z.string().trim().max(80).optional(),
   wording: z.string().trim().min(1).max(300),
   source: z.string().trim().min(1).max(200),
   sourceUrl: z.string().trim().max(300).optional(),
+  fileName: z.string().trim().max(255).optional(),
+  ocrSuggestionId: z.string().trim().max(120).optional(),
   recordedAt: z.string().trim().max(64).optional(),
 });
 
@@ -69,6 +78,7 @@ export const ocrSuggestionSchema = z.object({
   excerpt: z.string().max(400).optional(),
   uncertain: z.boolean().optional(),
   status: z.enum(["pending", "accepted", "dismissed"]),
+  reviewedAt: z.string().trim().max(64).optional(),
 });
 
 export type OcrSuggestion = z.infer<typeof ocrSuggestionSchema>;
@@ -113,6 +123,7 @@ export type CustomerDraft = {
   originalMessage: string;
   manufacturer: string;
   partNumber: string;
+  partNumberSource?: "manual" | "ocr" | null;
   partNumberUnknown: boolean;
   machine: string;
   voltage: TrackedField | null;
@@ -236,15 +247,36 @@ function findCatalogEntryByLength(lengthIn: number | null | undefined) {
   return hits.length === 1 ? hits[0] : null;
 }
 
+function nextMonotonicTimestamp(
+  history: CustomerPartSelection[],
+  requested?: string,
+): string {
+  const parsedRequested = requested ? Date.parse(requested) : Number.NaN;
+  const baseMs = Number.isFinite(parsedRequested)
+    ? parsedRequested
+    : Date.now();
+  const maxExistingMs = history.reduce((max, item) => {
+    const ms = item.recordedAt ? Date.parse(item.recordedAt) : Number.NaN;
+    return Number.isFinite(ms) && ms > max ? ms : max;
+  }, Number.NEGATIVE_INFINITY);
+  const effectiveMs =
+    Number.isFinite(maxExistingMs) && baseMs <= maxExistingMs
+      ? maxExistingMs + 1
+      : baseMs;
+  return new Date(effectiveMs).toISOString();
+}
+
 function validateCustomerSelection(
   raw: CustomerPartSelection,
+  history: CustomerPartSelection[] = [],
 ): CustomerPartSelection {
-  const recordedAt = raw.recordedAt || new Date().toISOString();
+  const recordedAt = nextMonotonicTimestamp(history, raw.recordedAt);
   if (raw.kind === "withdrawal") {
     return {
       kind: "withdrawal",
       part: null,
       lengthIn: null,
+      ...(raw.field ? { field: raw.field } : {}),
       wording: raw.wording.trim(),
       source: raw.source.trim(),
       recordedAt,
@@ -257,9 +289,12 @@ function validateCustomerSelection(
       kind: raw.kind,
       part: catalogMatch.part,
       lengthIn: catalogMatch.lengthIn,
+      ...(raw.field ? { field: raw.field } : {}),
       wording: raw.wording.trim(),
       source: raw.source.trim() || "Watlow catalog · p. " + catalogMatch.page,
       sourceUrl: raw.sourceUrl || catalogMatch.url,
+      ...(raw.fileName ? { fileName: raw.fileName } : {}),
+      ...(raw.ocrSuggestionId ? { ocrSuggestionId: raw.ocrSuggestionId } : {}),
       recordedAt,
     };
   }
@@ -267,11 +302,70 @@ function validateCustomerSelection(
     kind: raw.kind,
     part: raw.part?.trim() || null,
     ...(raw.lengthIn !== undefined ? { lengthIn: raw.lengthIn } : {}),
+    ...(raw.field ? { field: raw.field } : {}),
     wording: raw.wording.trim(),
     source: raw.source.trim(),
     ...(raw.sourceUrl ? { sourceUrl: raw.sourceUrl } : {}),
+    ...(raw.fileName ? { fileName: raw.fileName } : {}),
+    ...(raw.ocrSuggestionId ? { ocrSuggestionId: raw.ocrSuggestionId } : {}),
     recordedAt,
   };
+}
+
+function activeSelectionFromDraft(
+  draft: Pick<CustomerDraft, "customerSelection" | "selectionHistory">,
+): CustomerPartSelection | null {
+  const latest =
+    draft.customerSelection ?? draft.selectionHistory?.at(-1) ?? null;
+  if (!latest || latest.kind === "withdrawal") return null;
+  return latest;
+}
+
+function selectionLengthInches(sel: CustomerPartSelection): number | null {
+  const entry = findCatalogEntry(sel.part);
+  if (entry) return entry.lengthIn;
+  if (
+    typeof sel.lengthIn === "number" &&
+    Number.isFinite(sel.lengthIn) &&
+    sel.lengthIn > 0
+  ) {
+    return sel.lengthIn;
+  }
+  return null;
+}
+
+function clearSupersededPartNumber(
+  next: CustomerDraft,
+  current: CustomerDraft,
+  newPart: string | null,
+  explicitPartNumberInPatch: boolean,
+) {
+  if (explicitPartNumberInPatch) return;
+  const currentPart = next.partNumber.trim();
+  if (!currentPart) return;
+  const currentKey = normalizePartKey(currentPart);
+  const newKey = newPart ? normalizePartKey(newPart) : null;
+  if (newKey && currentKey === newKey) return;
+
+  const acceptedOcrPartKeys = new Set(
+    [...current.ocrSuggestions, ...next.ocrSuggestions]
+      .filter((s) => s.status === "accepted" && s.field === "partNumber")
+      .map((s) => normalizePartKey(s.suggestedValue)),
+  );
+  const priorSelectionPartKeys = new Set(
+    (next.selectionHistory ?? [])
+      .filter((s) => s.part && s.kind !== "withdrawal")
+      .map((s) => normalizePartKey(s.part!)),
+  );
+
+  if (
+    next.partNumberSource === "ocr" ||
+    acceptedOcrPartKeys.has(currentKey) ||
+    priorSelectionPartKeys.has(currentKey)
+  ) {
+    next.partNumber = "";
+    next.partNumberSource = null;
+  }
 }
 
 function appendSelectionHistory(
@@ -284,7 +378,8 @@ function appendSelectionHistory(
     prev.kind === entry.kind &&
     prev.part === entry.part &&
     prev.wording === entry.wording &&
-    prev.source === entry.source
+    prev.source === entry.source &&
+    prev.ocrSuggestionId === entry.ocrSuggestionId
   ) {
     return history;
   }
@@ -317,6 +412,7 @@ export function createEmptyCustomerDraft(id: string): CustomerDraft {
     originalMessage: "",
     manufacturer: "",
     partNumber: "",
+    partNumberSource: null,
     partNumberUnknown: false,
     machine: "",
     voltage: null,
@@ -498,6 +594,7 @@ export function applyDraftPatch(
     seenCatalogParts: [...(current.seenCatalogParts ?? [])],
     customerSelection: current.customerSelection ?? null,
     selectionHistory: [...(current.selectionHistory ?? [])],
+    partNumberSource: current.partNumberSource ?? null,
     updatedAt: new Date().toISOString(),
   };
 
@@ -517,18 +614,6 @@ export function applyDraftPatch(
     }
   }
   if (patch.manufacturer !== undefined) next.manufacturer = patch.manufacturer;
-  if (patch.partNumber !== undefined) {
-    next.partNumber = patch.partNumber;
-    if (patch.partNumber.trim() && patch.partNumberUnknown === undefined) {
-      next.partNumberUnknown = false;
-    }
-  }
-  if (patch.partNumberUnknown !== undefined) {
-    next.partNumberUnknown = patch.partNumberUnknown;
-    if (patch.partNumberUnknown && patch.partNumber === undefined) {
-      next.partNumber = "";
-    }
-  }
   if (patch.machine !== undefined) next.machine = patch.machine;
   if (patch.voltage !== undefined) next.voltage = patch.voltage;
   if (patch.wattage !== undefined) next.wattage = patch.wattage;
@@ -592,8 +677,195 @@ export function applyDraftPatch(
   if (patch.company !== undefined) next.company = patch.company;
   if (patch.phone !== undefined) next.phone = patch.phone;
   if (patch.quantity !== undefined) next.quantity = patch.quantity;
+
+  // Track newly accepted OCR suggestions chronologically at the moment of acceptance.
+  const newlyAcceptedPartOcrKeys = new Set<string>();
+  let acceptedLengthOcrInPatch = false;
   if (patch.ocrSuggestions !== undefined) {
-    next.ocrSuggestions = patch.ocrSuggestions;
+    const prevById = new Map(current.ocrSuggestions.map((s) => [s.id, s]));
+    const stampedSuggestions: OcrSuggestion[] = [];
+    for (const incoming of patch.ocrSuggestions) {
+      const prev = prevById.get(incoming.id);
+      const transitionedToReviewed =
+        prev?.status !== incoming.status && incoming.status !== "pending";
+      const reviewedAt = transitionedToReviewed
+        ? nextMonotonicTimestamp(next.selectionHistory ?? [], incoming.reviewedAt)
+        : prev?.reviewedAt ?? incoming.reviewedAt;
+      const stamped: OcrSuggestion = {
+        ...incoming,
+        ...(reviewedAt ? { reviewedAt } : {}),
+      };
+      stampedSuggestions.push(stamped);
+
+      if (prev?.status !== "accepted" && stamped.status === "accepted") {
+        if (stamped.field === "partNumber" && stamped.suggestedValue.trim()) {
+          const catalogMatch = findCatalogEntry(stamped.suggestedValue);
+          const partVal = catalogMatch
+            ? catalogMatch.part
+            : stamped.suggestedValue.trim();
+          newlyAcceptedPartOcrKeys.add(normalizePartKey(partVal));
+          const confirmedOcr = validateCustomerSelection(
+            {
+              kind: "confirmed_ocr",
+              part: partVal,
+              lengthIn: catalogMatch?.lengthIn ?? null,
+              field: "partNumber",
+              wording: `${stamped.label}: ${stamped.suggestedValue}`,
+              source: `Customer confirmed OCR from ${stamped.fileName}`,
+              sourceUrl: "/api/files/" + stamped.fileId,
+              fileName: stamped.fileName,
+              ocrSuggestionId: stamped.id,
+              recordedAt: reviewedAt,
+            },
+            next.selectionHistory ?? [],
+          );
+          next.customerSelection = confirmedOcr;
+          next.selectionHistory = appendSelectionHistory(
+            next.selectionHistory ?? [],
+            confirmedOcr,
+          );
+          next.partNumberSource = "ocr";
+        } else if (
+          stamped.field === "length" &&
+          stamped.suggestedValue.trim()
+        ) {
+          acceptedLengthOcrInPatch = true;
+          const parsedOcrLen = normalizeTrackedMeasurement(
+            {
+              value: stamped.suggestedValue,
+              provenance: "customer_confirmed",
+            },
+            null,
+          );
+          const ocrLenIn = measurementToInches(parsedOcrLen);
+          const catalogMatch = findCatalogEntryByLength(ocrLenIn);
+          if (catalogMatch) {
+            const confirmedOcr = validateCustomerSelection(
+              {
+                kind: "confirmed_ocr",
+                part: catalogMatch.part,
+                lengthIn: catalogMatch.lengthIn,
+                field: "length",
+                wording: `${stamped.label}: ${stamped.suggestedValue}`,
+                source: `Customer confirmed OCR from ${stamped.fileName}`,
+                sourceUrl: "/api/files/" + stamped.fileId,
+                fileName: stamped.fileName,
+                ocrSuggestionId: stamped.id,
+                recordedAt: reviewedAt,
+              },
+              next.selectionHistory ?? [],
+            );
+            next.customerSelection = confirmedOcr;
+            next.selectionHistory = appendSelectionHistory(
+              next.selectionHistory ?? [],
+              confirmedOcr,
+            );
+          }
+        }
+      }
+    }
+    next.ocrSuggestions = stampedSuggestions;
+  }
+
+  // Handle explicit partNumber / partNumberUnknown edits.
+  if (patch.partNumber !== undefined) {
+    const incomingPart = patch.partNumber.trim();
+    const prevPart = current.partNumber.trim();
+    next.partNumber = patch.partNumber;
+    if (incomingPart && patch.partNumberUnknown === undefined) {
+      next.partNumberUnknown = false;
+    }
+    if (
+      incomingPart &&
+      newlyAcceptedPartOcrKeys.has(normalizePartKey(incomingPart))
+    ) {
+      next.partNumberSource = "ocr";
+    } else if (incomingPart !== prevPart) {
+      if (incomingPart) {
+        next.partNumberSource = "manual";
+        if (patch.customerSelection === undefined) {
+          const entry = findCatalogEntry(incomingPart);
+          const active = activeSelectionFromDraft(next);
+          const isCorrection = Boolean(
+            active?.part &&
+              normalizePartKey(active.part) !==
+                normalizePartKey(entry ? entry.part : incomingPart),
+          );
+          const manualSel = validateCustomerSelection(
+            {
+              kind: isCorrection ? "correction" : "explicit_choice",
+              part: entry ? entry.part : incomingPart,
+              ...(entry ? { lengthIn: entry.lengthIn } : {}),
+              field: "partNumber",
+              wording: `Entered part number ${incomingPart}`,
+              source: entry
+                ? `Customer intake form (Watlow catalog · p. ${entry.page})`
+                : "Customer intake form",
+              ...(entry ? { sourceUrl: entry.url } : {}),
+            },
+            next.selectionHistory ?? [],
+          );
+          next.customerSelection = manualSel;
+          next.selectionHistory = appendSelectionHistory(
+            next.selectionHistory ?? [],
+            manualSel,
+          );
+        }
+      } else {
+        next.partNumberSource = null;
+        const active = activeSelectionFromDraft(next);
+        if (
+          active?.field === "partNumber" &&
+          patch.customerSelection === undefined
+        ) {
+          const withdrawal = validateCustomerSelection(
+            {
+              kind: "withdrawal",
+              part: null,
+              lengthIn: null,
+              field: "partNumber",
+              wording: "Customer cleared part number",
+              source: "Customer intake form",
+            },
+            next.selectionHistory ?? [],
+          );
+          next.customerSelection = withdrawal;
+          next.selectionHistory = appendSelectionHistory(
+            next.selectionHistory ?? [],
+            withdrawal,
+          );
+        }
+      }
+    }
+  }
+  if (patch.partNumberUnknown !== undefined) {
+    next.partNumberUnknown = patch.partNumberUnknown;
+    if (patch.partNumberUnknown && patch.partNumber === undefined) {
+      next.partNumber = "";
+      next.partNumberSource = null;
+      const active = activeSelectionFromDraft(next);
+      if (
+        active?.field === "partNumber" &&
+        patch.customerSelection === undefined
+      ) {
+        const withdrawal = validateCustomerSelection(
+          {
+            kind: "withdrawal",
+            part: null,
+            lengthIn: null,
+            field: "partNumber",
+            wording: "Part number marked worn off or unknown",
+            source: "Customer intake form",
+          },
+          next.selectionHistory ?? [],
+        );
+        next.customerSelection = withdrawal;
+        next.selectionHistory = appendSelectionHistory(
+          next.selectionHistory ?? [],
+          withdrawal,
+        );
+      }
+    }
   }
 
   if (patch.seenCatalogParts !== undefined) {
@@ -609,7 +881,23 @@ export function applyDraftPatch(
     if (patch.customerSelection === null) {
       next.customerSelection = null;
     } else {
-      const validated = validateCustomerSelection(patch.customerSelection);
+      const priorNonWithdrawal = [...(next.selectionHistory ?? [])]
+        .reverse()
+        .find((item) => item.kind !== "withdrawal" && item.part);
+      const rawIncoming = { ...patch.customerSelection };
+      if (
+        rawIncoming.kind === "explicit_choice" &&
+        priorNonWithdrawal?.part &&
+        rawIncoming.part &&
+        normalizePartKey(priorNonWithdrawal.part) !==
+          normalizePartKey(rawIncoming.part)
+      ) {
+        rawIncoming.kind = "correction";
+      }
+      const validated = validateCustomerSelection(
+        rawIncoming,
+        next.selectionHistory ?? [],
+      );
       next.customerSelection = validated;
       next.selectionHistory = appendSelectionHistory(
         next.selectionHistory ?? [],
@@ -617,75 +905,114 @@ export function applyDraftPatch(
       );
       if (validated.kind === "withdrawal") {
         next.suggestedCatalogPart = null;
-      } else if (validated.part && findCatalogEntry(validated.part)) {
-        next.suggestedCatalogPart = validated.part;
+        clearSupersededPartNumber(next, current, null, false);
+      } else if (validated.part) {
+        if (findCatalogEntry(validated.part)) {
+          next.suggestedCatalogPart = validated.part;
+        }
+        clearSupersededPartNumber(
+          next,
+          current,
+          validated.part,
+          Boolean(patch.partNumber && patch.partNumber.trim()),
+        );
       }
     }
   } else if (patch.lengthValue?.provenance === "unknown") {
-    const withdrawal = validateCustomerSelection({
-      kind: "withdrawal",
-      part: null,
-      lengthIn: null,
-      wording: patch.lengthValue.note || "Customer not sure of heater length",
-      source: "Customer intake",
-    });
-    next.customerSelection = withdrawal;
-    next.selectionHistory = appendSelectionHistory(
-      next.selectionHistory ?? [],
-      withdrawal,
-    );
-    next.suggestedCatalogPart = null;
-  } else if (patch.lengthValue?.provenance === "customer_uncertain") {
-    next.suggestedCatalogPart = null;
-    if (
-      next.customerSelection &&
-      next.customerSelection.kind !== "withdrawal"
-    ) {
-      const withdrawal = validateCustomerSelection({
-        kind: "withdrawal",
-        part: null,
-        lengthIn: null,
-        wording: "Customer marked heater length as uncertain",
-        source: "Customer intake",
-      });
+    if (next.customerSelection?.kind !== "withdrawal") {
+      const withdrawal = validateCustomerSelection(
+        {
+          kind: "withdrawal",
+          part: null,
+          lengthIn: null,
+          wording:
+            patch.lengthValue.note || "Customer not sure of heater length",
+          source: "Customer intake",
+        },
+        next.selectionHistory ?? [],
+      );
       next.customerSelection = withdrawal;
       next.selectionHistory = appendSelectionHistory(
         next.selectionHistory ?? [],
         withdrawal,
       );
     }
+    next.suggestedCatalogPart = null;
+    clearSupersededPartNumber(next, current, null, false);
+  } else if (patch.lengthValue?.provenance === "customer_uncertain") {
+    next.suggestedCatalogPart = null;
+    if (activeSelectionFromDraft(next)) {
+      const withdrawal = validateCustomerSelection(
+        {
+          kind: "withdrawal",
+          part: null,
+          lengthIn: null,
+          wording: "Customer marked heater length as uncertain",
+          source: "Customer intake",
+        },
+        next.selectionHistory ?? [],
+      );
+      next.customerSelection = withdrawal;
+      next.selectionHistory = appendSelectionHistory(
+        next.selectionHistory ?? [],
+        withdrawal,
+      );
+      clearSupersededPartNumber(next, current, null, false);
+    }
+  } else if (
+    patch.lengthValue !== undefined &&
+    !acceptedLengthOcrInPatch &&
+    next.lengthValue &&
+    (next.lengthValue.provenance === "customer_provided" ||
+      next.lengthValue.provenance === "customer_confirmed")
+  ) {
+    // Rule B: if a manual length edit contradicts the active part choice,
+    // keep the new measurement and invalidate the old choice (preserving equivalent
+    // measurements such as 152.4 mm for 6 in).
+    const active = activeSelectionFromDraft(next);
+    if (active) {
+      const activeLenIn = selectionLengthInches(active);
+      const newLenIn = measurementToInches(next.lengthValue);
+      if (
+        activeLenIn !== null &&
+        newLenIn !== null &&
+        Math.abs(newLenIn - activeLenIn) > 0.05
+      ) {
+        const formattedNew = formatMeasurement(next.lengthValue, {
+          fallbackUnit: next.dimensionsUnit,
+        });
+        const invalidation = validateCustomerSelection(
+          {
+            kind: "withdrawal",
+            part: null,
+            lengthIn: null,
+            wording: `Edited length to ${formattedNew}, invalidating earlier ${active.part ?? `${activeLenIn}-inch`} selection`,
+            source: "Customer intake form",
+          },
+          next.selectionHistory ?? [],
+        );
+        next.customerSelection = invalidation;
+        next.selectionHistory = appendSelectionHistory(
+          next.selectionHistory ?? [],
+          invalidation,
+        );
+        next.suggestedCatalogPart = null;
+        clearSupersededPartNumber(next, current, null, false);
+      }
+    }
   }
 
+  // Rule A: suggestedCatalogPart is strictly a suggestion for comparison, never a customer choice.
   if (patch.suggestedCatalogPart !== undefined) {
     if (patch.suggestedCatalogPart === null) {
       next.suggestedCatalogPart = null;
     } else {
       const entry = findCatalogEntry(patch.suggestedCatalogPart);
       next.suggestedCatalogPart = entry ? entry.part : null;
-      if (
-        entry &&
-        patch.customerSelection === undefined &&
-        (next.lengthValue?.provenance === "customer_provided" ||
-          next.lengthValue?.provenance === "customer_confirmed")
-      ) {
-        const isCorrection = Boolean(
-          next.customerSelection &&
-            next.customerSelection.part &&
-            next.customerSelection.part !== entry.part,
-        );
-        const selection = validateCustomerSelection({
-          kind: isCorrection ? "correction" : "explicit_choice",
-          part: entry.part,
-          lengthIn: entry.lengthIn,
-          wording: `Selected ${entry.lengthIn}-inch heater (${entry.part})`,
-          source: "Watlow catalog · p. " + entry.page,
-          sourceUrl: entry.url,
-        });
-        next.customerSelection = selection;
-        next.selectionHistory = appendSelectionHistory(
-          next.selectionHistory ?? [],
-          selection,
-        );
+      if (entry) {
+        next.seenCatalogParts = [
+          ...new Set([...(next.seenCatalogParts ?? []), entry.part]),
+        ];
       }
     }
   }
@@ -953,15 +1280,19 @@ export function buildOwnerQuoteFromDraft(
   };
 
   // Build structured part evidence distinguishing:
-  // - catalog suggestions only seen by the customer
-  // - explicit customer choices, corrections, and withdrawals
-  // - customer-confirmed OCR suggestions
+  // - catalog suggestions only seen by the customer (including suggestedCatalogPart)
+  // - explicit customer choices, confirmed OCR acceptances, corrections, and withdrawals in chronological order
   // - pending unconfirmed OCR readings
   const partEvidence: PartEvidenceItem[] = [];
 
-  for (const seenPart of draft.seenCatalogParts ?? []) {
-    const entry = findCatalogEntry(seenPart);
-    if (!entry) continue;
+  const seenSet = new Set<string>();
+  for (const candidatePart of [
+    ...(draft.seenCatalogParts ?? []),
+    ...(draft.suggestedCatalogPart ? [draft.suggestedCatalogPart] : []),
+  ]) {
+    const entry = findCatalogEntry(candidatePart);
+    if (!entry || seenSet.has(entry.part)) continue;
+    seenSet.add(entry.part);
     partEvidence.push({
       id: "seen-" + entry.part,
       kind: "catalog_suggestion_seen",
@@ -979,65 +1310,78 @@ export function buildOwnerQuoteFromDraft(
         ? [draft.customerSelection]
         : [];
 
+  const representedOcrIds = new Set<string>();
+  const representedParts = new Set<string>();
+  const latestRawSelection = rawSelections.at(-1) ?? null;
+
   rawSelections.forEach((sel, idx) => {
     const validated = validateCustomerSelection(sel);
+    if (validated.ocrSuggestionId) {
+      representedOcrIds.add(validated.ocrSuggestionId);
+    }
+    if (validated.part) {
+      representedParts.add(normalizePartKey(validated.part));
+    }
+    const isEarlierSuperseded =
+      idx < rawSelections.length - 1 &&
+      validated.kind !== "withdrawal" &&
+      Boolean(latestRawSelection) &&
+      (latestRawSelection!.kind === "withdrawal" ||
+        (latestRawSelection!.part &&
+          validated.part &&
+          normalizePartKey(latestRawSelection!.part) !==
+            normalizePartKey(validated.part)));
+
     partEvidence.push({
-      id: `sel-${idx + 1}`,
+      id: validated.ocrSuggestionId
+        ? "ocr-" + validated.ocrSuggestionId
+        : `sel-${idx + 1}`,
       kind:
         validated.kind === "withdrawal"
           ? "customer_withdrawal"
           : validated.kind === "correction"
             ? "customer_correction"
-            : "customer_choice",
+            : validated.kind === "confirmed_ocr"
+              ? "customer_confirmed_ocr"
+              : "customer_choice",
       part: validated.part,
+      ...(validated.field ? { field: validated.field } : {}),
       wording: validated.wording,
       source: validated.source,
       ...(validated.sourceUrl ? { sourceUrl: validated.sourceUrl } : {}),
+      ...(validated.fileName ? { fileName: validated.fileName } : {}),
       ...(validated.recordedAt ? { recordedAt: validated.recordedAt } : {}),
+      ...(isEarlierSuperseded
+        ? {
+            resolution: {
+              status: "superseded" as const,
+              reason:
+                latestRawSelection!.kind === "withdrawal"
+                  ? "Superseded by later customer withdrawal or contradicting edit"
+                  : `Superseded by later customer selection (${latestRawSelection!.part})`,
+              resolvedAt:
+                latestRawSelection!.recordedAt || new Date().toISOString(),
+            },
+          }
+        : {}),
     });
   });
-
-  // Legacy fallback: if a draft had suggestedCatalogPart set with a firm length
-  // before selectionHistory existed, carry that validated selection forward.
-  if (
-    rawSelections.length === 0 &&
-    draft.suggestedCatalogPart &&
-    (draft.lengthValue?.provenance === "customer_provided" ||
-      draft.lengthValue?.provenance === "customer_confirmed")
-  ) {
-    const entry = findCatalogEntry(draft.suggestedCatalogPart);
-    if (entry) {
-      partEvidence.push({
-        id: "sel-catalog-" + entry.part,
-        kind: "customer_choice",
-        part: entry.part,
-        wording: `Selected ${entry.lengthIn}-inch heater (${entry.part})`,
-        source: "Watlow catalog · p. " + entry.page,
-        sourceUrl: entry.url,
-      });
-    }
-  }
 
   const acceptedOcrParts = new Set(
     draft.ocrSuggestions
       .filter((s) => s.status === "accepted" && s.field === "partNumber")
       .map((s) => normalizePartKey(s.suggestedValue)),
   );
-  const selectedParts = new Set(
-    partEvidence
-      .filter(
-        (e) =>
-          (e.kind === "customer_choice" || e.kind === "customer_correction") &&
-          e.part,
-      )
-      .map((e) => normalizePartKey(e.part!)),
-  );
 
+  // Only emit a standalone form part number for legacy drafts without selectionHistory;
+  // never let an OCR-populated or superseded partNumber reintroduce an old choice.
   if (
+    rawSelections.length === 0 &&
     draft.partNumber.trim() &&
     !draft.partNumberUnknown &&
+    draft.partNumberSource !== "ocr" &&
     !acceptedOcrParts.has(normalizePartKey(draft.partNumber)) &&
-    !selectedParts.has(normalizePartKey(draft.partNumber))
+    !representedParts.has(normalizePartKey(draft.partNumber))
   ) {
     const entry = findCatalogEntry(draft.partNumber);
     partEvidence.push({
@@ -1055,6 +1399,7 @@ export function buildOwnerQuoteFromDraft(
 
   for (const s of draft.ocrSuggestions) {
     if (s.status === "dismissed") continue;
+    if (s.status === "accepted" && representedOcrIds.has(s.id)) continue;
     const ownerFileUrl = "/api/files/" + s.fileId;
     const catalogMatch =
       s.field === "partNumber" ? findCatalogEntry(s.suggestedValue) : null;
@@ -1079,6 +1424,9 @@ export function buildOwnerQuoteFromDraft(
           : `Unconfirmed OCR from ${s.fileName}`,
       sourceUrl: ownerFileUrl,
       fileName: s.fileName,
+      ...(s.status === "accepted" && s.reviewedAt
+        ? { recordedAt: s.reviewedAt }
+        : {}),
     });
   }
 
@@ -1108,9 +1456,11 @@ export function buildOwnerQuoteFromDraft(
     .reverse()
     .find(
       (e) =>
-        e.kind === "customer_choice" ||
-        e.kind === "customer_correction" ||
-        e.kind === "customer_withdrawal",
+        !e.resolution &&
+        (e.kind === "customer_choice" ||
+          e.kind === "customer_correction" ||
+          e.kind === "customer_withdrawal" ||
+          (e.kind === "customer_confirmed_ocr" && Boolean(e.part))),
     );
   if (latestSelection) {
     if (latestSelection.kind === "customer_withdrawal") {

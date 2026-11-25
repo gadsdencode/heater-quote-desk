@@ -612,6 +612,440 @@ test.describe("Deterministic decision, measurement, and account identity rules",
     expect(canonical.company).toBe("Northline Molding");
     expect(canonical.contactName).toBe("Jordan Taylor");
   });
+
+  test("4. Bug 1 regression (unit): manual length edit contradicting active choice invalidates old choice; 152.4 mm and voltage-only edits preserve it", () => {
+    // Customer explicitly clicks 6-inch (G6A92-L12).
+    let draft = createEmptyCustomerDraft("draft-bug1-manual-edit");
+    draft = applyDraftPatch(draft, {
+      description: WATLOW_PROMPT,
+      manufacturer: "Watlow",
+      quantity: 2,
+      contactName: "Manual Edit",
+      contactEmail: "manual-edit@example.com",
+      lengthValue: {
+        value: "6 in",
+        numericValue: 6,
+        unit: "in",
+        provenance: "customer_provided",
+      },
+      suggestedCatalogPart: "G6A92-L12",
+      customerSelection: {
+        kind: "explicit_choice",
+        part: "G6A92-L12",
+        lengthIn: 6,
+        wording: "Selected 6-inch heater (G6A92-L12)",
+        source: "Watlow catalog · p. 38",
+      },
+    });
+
+    // Equivalent measurement (152.4 mm for 6 in) must preserve the valid choice.
+    const metricEquivalent = applyDraftPatch(draft, {
+      dimensionsUnit: "mm",
+      lengthValue: {
+        value: "152.4 mm",
+        numericValue: 152.4,
+        unit: "mm",
+        provenance: "customer_provided",
+      },
+    });
+    const equivQuote = makeQuote(buildOwnerQuoteFromDraft(metricEquivalent, []));
+    const equivMatches = matchesFor(equivQuote, []);
+    const equivDecision = confirmationDecision(equivQuote, equivMatches);
+    expect(equivDecision.resolvedPart).toBe("G6A92-L12");
+    expect(equivDecision.eligibleMatchIds).toEqual(["catalog-G6A92-L12"]);
+
+    // Voltage-only edit must also preserve the valid choice.
+    const voltageOnly = applyDraftPatch(draft, {
+      voltage: { value: "240 V", provenance: "customer_provided" },
+    });
+    const voltQuote = makeQuote(buildOwnerQuoteFromDraft(voltageOnly, []));
+    const voltDecision = confirmationDecision(
+      voltQuote,
+      matchesFor(voltQuote, []),
+    );
+    expect(voltDecision.resolvedPart).toBe("G6A92-L12");
+    expect(voltDecision.eligibleMatchIds).toEqual(["catalog-G6A92-L12"]);
+
+    // Contradicting manual length edit (6 in -> 4 in) saves 4 in and invalidates old 6-inch choice.
+    const editedTo4 = applyDraftPatch(draft, {
+      lengthValue: {
+        value: "4 in",
+        numericValue: 4,
+        unit: "in",
+        provenance: "customer_provided",
+      },
+    });
+    expect(editedTo4.lengthValue?.numericValue).toBe(4);
+    expect(editedTo4.lengthValue?.unit).toBe("in");
+    expect(editedTo4.suggestedCatalogPart).toBeNull();
+
+    const editedQuote = makeQuote(buildOwnerQuoteFromDraft(editedTo4, []));
+    const editedMatches = matchesFor(editedQuote, []);
+    const editedDecision = confirmationDecision(editedQuote, editedMatches);
+    expect(editedQuote.measurements?.length?.numericValue).toBe(4);
+    expect(editedQuote.measurements?.length?.unit).toBe("in");
+    expect(editedDecision.resolvedPart).toBeNull();
+    expect(editedDecision.eligibleMatchIds).toEqual([]);
+    expect(editedDecision.needsClarification).toBe(true);
+
+    // Companion: explicitly selecting 4-inch after the edit makes ONLY G4A87-L12 eligible.
+    const reselected4 = applyDraftPatch(editedTo4, {
+      lengthValue: {
+        value: "4 in",
+        numericValue: 4,
+        unit: "in",
+        provenance: "customer_provided",
+      },
+      suggestedCatalogPart: "G4A87-L12",
+      customerSelection: {
+        kind: "explicit_choice",
+        part: "G4A87-L12",
+        lengthIn: 4,
+        wording: "Selected 4-inch heater (G4A87-L12)",
+        source: "Watlow catalog · p. 37",
+      },
+    });
+    const reselectedQuote = makeQuote(buildOwnerQuoteFromDraft(reselected4, []));
+    const reselectedDecision = confirmationDecision(
+      reselectedQuote,
+      matchesFor(reselectedQuote, []),
+    );
+    expect(reselectedDecision.resolvedPart).toBe("G4A87-L12");
+    expect(reselectedDecision.eligibleMatchIds).toEqual(["catalog-G4A87-L12"]);
+  });
+
+  test("5. Bug 2 regression (unit): photo reading accepted then corrected to 6-inch or withdrawn with 'I’m not sure' preserves chronological order and retains prior evidence", () => {
+    const fileId = "22222222-2222-4222-8222-222222222222";
+    const ocrPartSuggestion = {
+      id: "ocr-part-g4",
+      fileId,
+      fileName: "NLM-1041.pdf",
+      fileUrl: `/api/public/rfq/files/${fileId}`,
+      fileMime: "application/pdf",
+      field: "partNumber" as const,
+      label: "Part number",
+      suggestedValue: "G4A87-L12",
+      status: "pending" as const,
+    };
+
+    let base = createEmptyCustomerDraft("draft-bug2-photo");
+    base = applyDraftPatch(base, {
+      description: WATLOW_PROMPT,
+      manufacturer: "Watlow",
+      quantity: 2,
+      contactName: "Photo Order",
+      contactEmail: "photo-order@example.com",
+      ocrSuggestions: [ocrPartSuggestion],
+    });
+
+    // Step 1: Customer accepts G4A87-L12 read from the attachment.
+    const afterAccept = applyDraftPatch(base, {
+      ocrSuggestions: [{ ...ocrPartSuggestion, status: "accepted" }],
+      partNumber: "G4A87-L12",
+      partNumberUnknown: false,
+    });
+    const acceptedQuote = makeQuote(buildOwnerQuoteFromDraft(afterAccept, []));
+    const acceptedDecision = confirmationDecision(
+      acceptedQuote,
+      matchesFor(acceptedQuote, []),
+    );
+    expect(acceptedDecision.resolvedPart).toBe("G4A87-L12");
+    expect(acceptedDecision.eligibleMatchIds).toEqual(["catalog-G4A87-L12"]);
+
+    // Ending A: Customer later picks 6-inch (G6A92-L12).
+    const afterPick6 = applyDraftPatch(afterAccept, {
+      lengthValue: {
+        value: "6 in",
+        numericValue: 6,
+        unit: "in",
+        provenance: "customer_provided",
+      },
+      suggestedCatalogPart: "G6A92-L12",
+      customerSelection: {
+        kind: "explicit_choice",
+        part: "G6A92-L12",
+        lengthIn: 6,
+        wording: "Selected 6-inch heater (G6A92-L12)",
+        source: "Watlow catalog · p. 38",
+      },
+    });
+    // Retrying a form save must NOT reintroduce G4A87-L12 from the earlier photo-populated partNumber.
+    const afterRetrySave = applyDraftPatch(afterPick6, {
+      partNumber: afterPick6.partNumber,
+      lengthValue: afterPick6.lengthValue,
+    });
+    const correctedQuote = makeQuote(buildOwnerQuoteFromDraft(afterRetrySave, []));
+    const correctedDecision = confirmationDecision(
+      correctedQuote,
+      matchesFor(correctedQuote, []),
+    );
+    expect(correctedDecision.resolvedPart).toBe("G6A92-L12");
+    expect(correctedDecision.eligibleMatchIds).toEqual(["catalog-G6A92-L12"]);
+    // Earlier photo reading remains visible as prior evidence.
+    expect(
+      correctedQuote.partEvidence?.some(
+        (item) =>
+          item.kind === "customer_confirmed_ocr" &&
+          item.part === "G4A87-L12" &&
+          item.fileName === "NLM-1041.pdf",
+      ),
+    ).toBe(true);
+
+    // Ending B: After accepting the photo reading, customer selects "I'm not sure".
+    const afterWithdraw = applyDraftPatch(afterAccept, {
+      lengthValue: {
+        value: "Unknown",
+        numericValue: null,
+        unit: null,
+        provenance: "unknown",
+        note: "Customer not sure of heater length",
+      },
+      suggestedCatalogPart: null,
+      customerSelection: {
+        kind: "withdrawal",
+        part: null,
+        lengthIn: null,
+        wording: "I’m not sure which length it was.",
+        source: "Public catalog length selector",
+      },
+    });
+    const afterWithdrawRetry = applyDraftPatch(afterWithdraw, {
+      partNumber: afterWithdraw.partNumber,
+      lengthValue: afterWithdraw.lengthValue,
+    });
+    const withdrawnQuote = makeQuote(
+      buildOwnerQuoteFromDraft(afterWithdrawRetry, []),
+    );
+    const withdrawnDecision = confirmationDecision(
+      withdrawnQuote,
+      matchesFor(withdrawnQuote, []),
+    );
+    expect(withdrawnDecision.resolvedPart).toBeNull();
+    expect(withdrawnDecision.eligibleMatchIds).toEqual([]);
+    expect(withdrawnDecision.needsClarification).toBe(true);
+    expect(
+      withdrawnQuote.partEvidence?.some(
+        (item) =>
+          item.kind === "customer_confirmed_ocr" &&
+          item.part === "G4A87-L12" &&
+          item.fileName === "NLM-1041.pdf",
+      ),
+    ).toBe(true);
+  });
+
+  test("6. Bug 3 & legacy compatibility regression (unit): AI suggestedCatalogPart + firm length never establishes choice; legacy suggestion-only and unordered conflicts reopen for clarification", () => {
+    // 6a. Customer supplies firm 6 in length without choosing a part; later patch suggests G4A87-L12 (and control G6A92-L12).
+    let base = createEmptyCustomerDraft("draft-bug3-suggestion");
+    base = applyDraftPatch(base, {
+      description: WATLOW_PROMPT,
+      manufacturer: "Watlow",
+      quantity: 2,
+      contactName: "Suggestion Only",
+      contactEmail: "suggestion-only@example.com",
+      lengthValue: {
+        value: "6 in",
+        numericValue: 6,
+        unit: "in",
+        provenance: "customer_provided",
+      },
+    });
+
+    for (const suggestedPart of ["G4A87-L12", "G6A92-L12"] as const) {
+      const afterSuggestion = applyDraftPatch(base, {
+        suggestedCatalogPart: suggestedPart,
+      });
+      expect(afterSuggestion.customerSelection).toBeNull();
+      expect(afterSuggestion.selectionHistory ?? []).toHaveLength(0);
+      const ownerPayload = buildOwnerQuoteFromDraft(afterSuggestion, []);
+      expect(
+        ownerPayload.partEvidence.some(
+          (e) =>
+            e.kind === "customer_choice" || e.kind === "customer_correction",
+        ),
+      ).toBe(false);
+      const q = makeQuote(ownerPayload);
+      const dec = confirmationDecision(q, matchesFor(q, []));
+      expect(dec.resolvedPart).toBeNull();
+      expect(dec.eligibleMatchIds).toEqual([]);
+      expect(dec.needsClarification).toBe(true);
+    }
+
+    // 6b. Old saved draft containing ONLY suggestedCatalogPart + firm length stays pending on build AND legacy hydration.
+    const oldSavedDraft: CustomerDraft = {
+      ...createEmptyCustomerDraft("draft-legacy-suggestion"),
+      description: WATLOW_PROMPT,
+      manufacturer: "Watlow",
+      contactName: "Legacy Draft",
+      contactEmail: "legacy-draft@example.com",
+      lengthValue: {
+        value: "6 in",
+        numericValue: 6,
+        unit: "in",
+        provenance: "customer_provided",
+      },
+      suggestedCatalogPart: "G6A92-L12",
+      customerSelection: undefined,
+      selectionHistory: undefined,
+    };
+    const legacyFromDraft = makeQuote(buildOwnerQuoteFromDraft(oldSavedDraft, []));
+    const legacyFromDraftDecision = confirmationDecision(
+      legacyFromDraft,
+      matchesFor(legacyFromDraft, []),
+    );
+    expect(legacyFromDraftDecision.resolvedPart).toBeNull();
+    expect(legacyFromDraftDecision.eligibleMatchIds).toEqual([]);
+    expect(legacyFromDraftDecision.needsClarification).toBe(true);
+
+    const legacyOpenQuote = hydrateLegacyQuote(
+      makeQuote({ partEvidence: undefined, measurements: undefined }),
+      {
+        id: "draft-legacy-suggestion",
+        company: "Northline Molding",
+        contactName: "Jordan Taylor",
+        dimensionsUnit: "in",
+        lengthValue: { value: "6 in", provenance: "customer_provided" },
+        suggestedCatalogPart: "G6A92-L12",
+      },
+    );
+    const legacyHydratedDecision = confirmationDecision(
+      legacyOpenQuote,
+      matchesFor(legacyOpenQuote, []),
+    );
+    expect(legacyHydratedDecision.resolvedPart).toBeNull();
+    expect(legacyHydratedDecision.eligibleMatchIds).toEqual([]);
+    expect(legacyHydratedDecision.needsClarification).toBe(true);
+
+    // 6c. Conflicting legacy choices with NO reliable chronological order reopen for clarification.
+    const unorderedConflictQuote = makeQuote({
+      partEvidence: [
+        {
+          id: "sel-1",
+          kind: "customer_choice",
+          part: "G6A92-L12",
+          wording: "Selected 6-inch heater (G6A92-L12)",
+          source: "Watlow catalog · p. 38",
+          recordedAt: "2026-11-24T12:05:00.000Z",
+        },
+        {
+          id: "ocr-legacy-1",
+          kind: "customer_confirmed_ocr",
+          part: "G4A87-L12",
+          field: "partNumber",
+          wording: "Part number: G4A87-L12",
+          source: "Customer confirmed OCR from NLM-1041.pdf",
+          fileName: "NLM-1041.pdf",
+        },
+      ],
+    });
+    const unorderedDecision = confirmationDecision(
+      unorderedConflictQuote,
+      matchesFor(unorderedConflictQuote, []),
+    );
+    expect(unorderedDecision.resolvedPart).toBeNull();
+    expect(unorderedDecision.eligibleMatchIds).toEqual([]);
+    expect(unorderedDecision.needsClarification).toBe(true);
+
+    // Legacy open quote saved with old suggestion fallback ID or contradicting 4 in measurement stays pending.
+    const legacySyntheticOpenQuote = makeQuote({
+      partEvidence: [
+        {
+          id: "sel-catalog-G6A92-L12",
+          kind: "customer_choice",
+          part: "G6A92-L12",
+          wording: "Selected 6-inch heater (G6A92-L12)",
+          source: "Watlow catalog · p. 38",
+        },
+      ],
+    });
+    expect(
+      confirmationDecision(
+        legacySyntheticOpenQuote,
+        matchesFor(legacySyntheticOpenQuote, []),
+      ).eligibleMatchIds,
+    ).toEqual([]);
+
+    const legacyContradictingLenQuote = makeQuote({
+      measurements: {
+        length: {
+          numericValue: 4,
+          unit: "in",
+          provenance: "customer_provided",
+        },
+      },
+      partEvidence: [
+        {
+          id: "sel-1",
+          kind: "customer_choice",
+          part: "G6A92-L12",
+          wording: "Selected 6-inch heater (G6A92-L12)",
+          source: "Watlow catalog · p. 38",
+          recordedAt: "2026-11-24T12:05:00.000Z",
+        },
+      ],
+    });
+    expect(
+      confirmationDecision(
+        legacyContradictingLenQuote,
+        matchesFor(legacyContradictingLenQuote, []),
+      ).eligibleMatchIds,
+    ).toEqual([]);
+
+    // 6d. Verifiable single choice, completed approvals, and single repeat-order history match are preserved.
+    const completedApproval = hydrateLegacyQuote(
+      makeQuote({
+        partEvidence: undefined,
+        confirmed: {
+          id: "catalog-G6A92-L12",
+          part: "G6A92-L12",
+          manufacturer: "Watlow",
+          description: "Watlow FIREROD cartridge heater",
+          specs: "6 in long · 240 V · 250 W · 0.375 in dia.",
+          source: "Watlow catalog · p. 38",
+          url: "https://watlow.cld.bz/Watlow-Heating-Solutions/42/",
+          lastCents: null,
+        },
+        costCents: 13000,
+        priceCents: 16250,
+        approved: "2026-11-24T13:00:00.000Z",
+      }),
+      {
+        id: "draft-legacy-approved",
+        company: "Northline Molding",
+        contactName: "Jordan Taylor",
+        suggestedCatalogPart: "G6A92-L12",
+      },
+    );
+    expect(completedApproval.confirmed?.part).toBe("G6A92-L12");
+    expect(completedApproval.approved).toBe("2026-11-24T13:00:00.000Z");
+    expect(completedApproval.priceCents).toBe(16250);
+    const verifiableLegacy = hydrateLegacyQuote(
+      makeQuote({ partEvidence: undefined }),
+      {
+        id: "draft-legacy-part",
+        company: "Northline Molding",
+        contactName: "Jordan Taylor",
+        partNumber: "G6A92-L12",
+      },
+    );
+    const verifiableDecision = confirmationDecision(
+      verifiableLegacy,
+      matchesFor(verifiableLegacy, []),
+    );
+    expect(verifiableDecision.resolvedPart).toBe("G6A92-L12");
+    expect(verifiableDecision.eligibleMatchIds).toEqual(["catalog-G6A92-L12"]);
+
+    const singleHistoryQuote = makeQuote({ partEvidence: undefined });
+    const singleHistoryMatches = matchesFor(singleHistoryQuote, [
+      makeRecord({ id: "hist-only-g6", part: "G6A92-L12" }),
+    ]);
+    const singleHistoryDecision = confirmationDecision(
+      singleHistoryQuote,
+      singleHistoryMatches,
+    );
+    expect(singleHistoryDecision.resolvedPart).toBe("G6A92-L12");
+    expect(singleHistoryDecision.resolvedOrigin).toBe("single_history");
+    expect(singleHistoryDecision.eligibleMatchIds).toEqual(["hist-only-g6"]);
+  });
 });
 
 test.describe("Customer-to-owner handoff browser E2E regressions", () => {
@@ -1402,6 +1836,693 @@ test.describe("Customer-to-owner handoff browser E2E regressions", () => {
       if (proc) await proc.stop();
       if (fixture) await fixture.stop();
       await storage.cleanup();
+    }
+  });
+
+  test("5. Bug 1 E2E: manual length edit (6 in -> 4 in) invalidates old 6-inch choice; companion re-selection of 4-inch enables only G4A87-L12 and leaves price blank", async ({
+    browser,
+    request,
+  }) => {
+    test.setTimeout(150000);
+
+    // --- Part A: Click 6-inch, edit to 4 in directly, submit, reopen as owner ---
+    const ctxA = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+    });
+    let refA = "";
+    try {
+      const page = await ctxA.newPage();
+      await page.goto("/request-quote");
+
+      await page.locator("#customer-rfq-input").fill(WATLOW_PROMPT);
+      await page.getByRole("button", { name: "Send message" }).click();
+      const firstTurn = page.locator('[data-role="assistant-turn"]').last();
+      await expect(
+        firstTurn.getByRole("button", { name: "6-inch" }),
+      ).toBeVisible({ timeout: 30000 });
+      await waitForCustomerChatIdle(page, 30000);
+      await firstTurn.getByRole("button", { name: "6-inch" }).click();
+      await expect(
+        page.getByRole("complementary", { name: "Your request" }),
+      ).toContainText("6 in", { timeout: 15000 });
+      await waitForCustomerChatIdle(page, 30000);
+
+      // Open "Enter details directly" and change length to 4 inches.
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Enter details directly" })
+        .click();
+      const lengthInput = page.getByLabel("Heater length (in)");
+      await expect(lengthInput).toBeVisible({ timeout: 10000 });
+      await lengthInput.fill("4");
+      await lengthInput.blur();
+      await expect(
+        page.getByRole("complementary", { name: "Your request" }),
+      ).toContainText("4 in", { timeout: 10000 });
+
+      await page.getByLabel("Contact name *").fill("Morgan ManualEdit");
+      await page
+        .getByLabel("Reply email *")
+        .fill("morgan-edit-only@manualedit.example");
+      await page.getByLabel("Company (optional)").fill("ManualEdit Plastics");
+
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Review & submit" })
+        .click();
+      await page.getByRole("button", { name: "Submit quote request" }).click();
+      const hero = page.locator(".rfq-receipt-hero");
+      await expect(hero).toBeVisible({ timeout: 20000 });
+      refA = (await hero.getAttribute("data-receipt-reference"))!;
+    } finally {
+      await ctxA.close();
+    }
+
+    const deskA: Workspace = await (await request.get("/api/desk")).json();
+    const quoteA = deskA.quotes.find(
+      (q) => q.email === "morgan-edit-only@manualedit.example",
+    )!;
+    expect(quoteA).toBeDefined();
+    expect(quoteA.measurements?.length?.numericValue).toBe(4);
+    expect(quoteA.measurements?.length?.unit).toBe("in");
+    const revA = quoteA.rev;
+
+    // Server must reject confirmation of BOTH old 6-inch and unchosen 4-inch, leaving quote intact.
+    for (const matchId of ["catalog-G6A92-L12", "catalog-G4A87-L12"]) {
+      const denied = await request.post("/api/desk", {
+        data: {
+          id: quoteA.id,
+          rev: quoteA.rev,
+          action: "confirm",
+          match: matchId,
+        },
+      });
+      expect(denied.status()).toBe(409);
+    }
+    const deskAAfter: Workspace = await (await request.get("/api/desk")).json();
+    const unchangedA = deskAAfter.quotes.find((q) => q.id === quoteA.id)!;
+    expect(unchangedA.rev).toBe(revA);
+    expect(unchangedA.confirmed).toBeNull();
+    expect(unchangedA.priceCents).toBeNull();
+
+    // Owner UI shows 4 in measurement and disables both Confirm buttons.
+    const ownerCtxA = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+    });
+    try {
+      const ownerPage = await ownerCtxA.newPage();
+      await ownerPage.goto("/");
+      await ownerPage
+        .getByRole("button", { name: "Quote queue", exact: true })
+        .click();
+      await ownerPage
+        .getByRole("button", { name: new RegExp(refA) })
+        .first()
+        .click();
+      const ownerSidebar = ownerPage.getByRole("complementary", {
+        name: "Quote context",
+      });
+      await expect(ownerSidebar).toContainText("4 in");
+      await ownerSidebar
+        .getByRole("button", { name: "Review", exact: true })
+        .click();
+      const dialog = ownerPage.getByRole("dialog", {
+        name: "Review product matches",
+      });
+      await expect(
+        dialog.getByRole("button", { name: "Confirm G6A92-L12" }),
+      ).toBeDisabled();
+      await expect(
+        dialog.getByRole("button", { name: "Confirm G4A87-L12" }),
+      ).toBeDisabled();
+    } finally {
+      await ownerCtxA.close();
+    }
+
+    // --- Part B (Companion): After editing to 4 in, explicitly click 4-inch in Watlow comparison ---
+    const ctxB = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+    });
+    let refB = "";
+    try {
+      const page = await ctxB.newPage();
+      await page.goto("/request-quote");
+
+      await page.locator("#customer-rfq-input").fill(WATLOW_PROMPT);
+      await page.getByRole("button", { name: "Send message" }).click();
+      const firstTurn = page.locator('[data-role="assistant-turn"]').first();
+      await expect(
+        firstTurn.getByRole("button", { name: "6-inch" }),
+      ).toBeVisible({ timeout: 30000 });
+      await waitForCustomerChatIdle(page, 30000);
+      await firstTurn.getByRole("button", { name: "6-inch" }).click();
+      await expect(
+        page.getByRole("complementary", { name: "Your request" }),
+      ).toContainText("6 in", { timeout: 15000 });
+      await waitForCustomerChatIdle(page, 30000);
+
+      // Edit length to 4 in directly.
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Enter details directly" })
+        .click();
+      const lengthInput = page.getByLabel("Heater length (in)");
+      await lengthInput.fill("4");
+      await lengthInput.blur();
+      await expect(
+        page.getByRole("complementary", { name: "Your request" }),
+      ).toContainText("4 in", { timeout: 10000 });
+
+      // Return to Quote assistant and explicitly select "4-inch" in the Watlow comparison.
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Quote assistant" })
+        .click();
+      await expect(
+        firstTurn.getByRole("button", { name: "4-inch" }),
+      ).toBeVisible({ timeout: 15000 });
+      await firstTurn.getByRole("button", { name: "4-inch" }).click();
+      await waitForCustomerChatIdle(page, 30000);
+
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Enter details directly" })
+        .click();
+      await page.getByLabel("Contact name *").fill("Morgan Reselect4");
+      await page
+        .getByLabel("Reply email *")
+        .fill("morgan-reselect4@manualedit.example");
+      await page.getByLabel("Company (optional)").fill("ManualEdit Plastics");
+
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Review & submit" })
+        .click();
+      await page.getByRole("button", { name: "Submit quote request" }).click();
+      const hero = page.locator(".rfq-receipt-hero");
+      await expect(hero).toBeVisible({ timeout: 20000 });
+      refB = (await hero.getAttribute("data-receipt-reference"))!;
+    } finally {
+      await ctxB.close();
+    }
+
+    const deskB: Workspace = await (await request.get("/api/desk")).json();
+    const quoteB = deskB.quotes.find(
+      (q) => q.email === "morgan-reselect4@manualedit.example",
+    )!;
+    expect(quoteB).toBeDefined();
+    const revB = quoteB.rev;
+
+    // Server rejects old 6-inch part and leaves quote intact.
+    const denied6 = await request.post("/api/desk", {
+      data: {
+        id: quoteB.id,
+        rev: quoteB.rev,
+        action: "confirm",
+        match: "catalog-G6A92-L12",
+      },
+    });
+    expect(denied6.status()).toBe(409);
+    const deskBAfterDeny: Workspace = await (
+      await request.get("/api/desk")
+    ).json();
+    const stillUnchangedB = deskBAfterDeny.quotes.find(
+      (q) => q.id === quoteB.id,
+    )!;
+    expect(stillUnchangedB.rev).toBe(revB);
+    expect(stillUnchangedB.confirmed).toBeNull();
+    expect(stillUnchangedB.priceCents).toBeNull();
+
+    // Owner UI enables ONLY G4A87-L12; confirming succeeds and keeps price blank until cost is confirmed.
+    const ownerCtxB = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+    });
+    try {
+      const ownerPage = await ownerCtxB.newPage();
+      await ownerPage.goto("/");
+      await ownerPage
+        .getByRole("button", { name: "Quote queue", exact: true })
+        .click();
+      await ownerPage
+        .getByRole("button", { name: new RegExp(refB) })
+        .first()
+        .click();
+      await ownerPage
+        .getByRole("button", { name: "Review matching parts", exact: true })
+        .click();
+      const dialog = ownerPage.getByRole("dialog", {
+        name: "Review product matches",
+      });
+      await expect(
+        dialog.getByRole("button", { name: "Confirm G6A92-L12" }),
+      ).toBeDisabled();
+      await expect(
+        dialog.getByRole("button", { name: "Confirm G4A87-L12" }),
+      ).toBeEnabled();
+      await dialog.getByRole("button", { name: "Confirm G4A87-L12" }).click();
+
+      await expect(ownerPage.locator(".lineitem")).toContainText("G4A87-L12");
+      await expect(ownerPage.locator(".lineitem")).toContainText("Unit price —");
+
+      const deskBConfirmed: Workspace = await (
+        await request.get("/api/desk")
+      ).json();
+      const confirmedB = deskBConfirmed.quotes.find((q) => q.id === quoteB.id)!;
+      expect(confirmedB.confirmed?.part).toBe("G4A87-L12");
+      expect(confirmedB.costCents).toBeNull();
+      expect(confirmedB.priceCents).toBeNull();
+    } finally {
+      await ownerCtxB.close();
+    }
+  });
+
+  test("6. Bug 2 E2E: accepted photo reading G4A87-L12 superseded by 6-inch choice (retaining prior evidence) or cleared by 'I’m not sure'", async ({
+    browser,
+    request,
+  }) => {
+    test.setTimeout(180000);
+
+    async function setupAcceptedPhotoDraft(page: Page) {
+      await page.goto("/request-quote");
+      await page.locator("#customer-rfq-input").fill(WATLOW_PROMPT);
+      await page.getByRole("button", { name: "Send message" }).click();
+      const firstTurn = page.locator('[data-role="assistant-turn"]').last();
+      await expect(
+        firstTurn.getByRole("button", { name: "6-inch" }),
+      ).toBeVisible({ timeout: 30000 });
+      await waitForCustomerChatIdle(page, 30000);
+
+      // Upload NLM-1041.pdf (G4A87-L12), run OCR, and explicitly Confirm the Part number (G4A87-L12) reading.
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Enter details directly" })
+        .click();
+      await page
+        .locator('input[type="file"][aria-label="Add photo or document"]')
+        .setInputFiles("public/samples/NLM-1041.pdf");
+      await expect(page.locator(".rfq-attachment-grid")).toContainText(
+        "NLM-1041.pdf",
+        { timeout: 15000 },
+      );
+      await page
+        .getByRole("button", { name: "Read details from attachment" })
+        .click();
+      const ocrRow = page
+        .locator(".rfq-ocr-row")
+        .filter({ hasText: "G4A87-L12" })
+        .first();
+      await expect(ocrRow).toBeVisible({ timeout: 30000 });
+      await ocrRow.getByRole("button", { name: "Confirm" }).click();
+      await expect(
+        page.getByRole("complementary", { name: "Your request" }),
+      ).toContainText("G4A87-L12", { timeout: 10000 });
+    }
+
+    // --- Ending A: Accept G4A87-L12 from attachment, then explicitly choose 6-inch ---
+    const ctxA = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+    });
+    let refA = "";
+    try {
+      const page = await ctxA.newPage();
+      await setupAcceptedPhotoDraft(page);
+
+      // Switch back to Quote assistant and pick 6-inch.
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Quote assistant" })
+        .click();
+      const firstTurn = page.locator('[data-role="assistant-turn"]').first();
+      await expect(
+        firstTurn.getByRole("button", { name: "6-inch" }),
+      ).toBeVisible({ timeout: 15000 });
+      await firstTurn.getByRole("button", { name: "6-inch" }).click();
+      await expect(
+        page.getByRole("complementary", { name: "Your request" }),
+      ).toContainText("6 in", { timeout: 15000 });
+      await waitForCustomerChatIdle(page, 30000);
+
+      // Reload draft to verify outcome persists before submitting.
+      await page.reload();
+      await expect(
+        page.getByRole("complementary", { name: "Your request" }),
+      ).toContainText("6 in", { timeout: 15000 });
+
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Enter details directly" })
+        .click();
+      await page.getByLabel("Contact name *").fill("Riley PhotoCorrect");
+      await page
+        .getByLabel("Reply email *")
+        .fill("riley-correct@photoorder.example");
+      await page.getByLabel("Company (optional)").fill("PhotoOrder Co");
+
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Review & submit" })
+        .click();
+      await page.getByRole("button", { name: "Submit quote request" }).click();
+      const hero = page.locator(".rfq-receipt-hero");
+      await expect(hero).toBeVisible({ timeout: 20000 });
+      refA = (await hero.getAttribute("data-receipt-reference"))!;
+    } finally {
+      await ctxA.close();
+    }
+
+    const deskA: Workspace = await (await request.get("/api/desk")).json();
+    const quoteA = deskA.quotes.find(
+      (q) => q.email === "riley-correct@photoorder.example",
+    )!;
+    expect(quoteA).toBeDefined();
+    const revA = quoteA.rev;
+
+    // Earlier photo reading must remain stored as prior evidence.
+    expect(
+      quoteA.partEvidence?.some(
+        (item) =>
+          item.kind === "customer_confirmed_ocr" &&
+          item.part === "G4A87-L12" &&
+          item.fileName === "NLM-1041.pdf",
+      ),
+    ).toBe(true);
+
+    // Server MUST reject the older 4-inch photo reading and leave quote intact.
+    const deniedOldPhoto = await request.post("/api/desk", {
+      data: {
+        id: quoteA.id,
+        rev: quoteA.rev,
+        action: "confirm",
+        match: "catalog-G4A87-L12",
+      },
+    });
+    expect(deniedOldPhoto.status()).toBe(409);
+    const deskAAfterDeny: Workspace = await (
+      await request.get("/api/desk")
+    ).json();
+    const unchangedA = deskAAfterDeny.quotes.find((q) => q.id === quoteA.id)!;
+    expect(unchangedA.rev).toBe(revA);
+    expect(unchangedA.confirmed).toBeNull();
+    expect(unchangedA.priceCents).toBeNull();
+
+    // Owner reloads and inspects: ONLY G6A92-L12 is enabled, and earlier photo remains visible as prior evidence.
+    const ownerCtxA = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+    });
+    try {
+      const ownerPage = await ownerCtxA.newPage();
+      await ownerPage.goto("/");
+      await ownerPage.reload();
+      await ownerPage
+        .getByRole("button", { name: "Quote queue", exact: true })
+        .click();
+      await ownerPage
+        .getByRole("button", { name: new RegExp(refA) })
+        .first()
+        .click();
+      await ownerPage
+        .getByRole("button", { name: "Review matching parts", exact: true })
+        .click();
+      const dialog = ownerPage.getByRole("dialog", {
+        name: "Review product matches",
+      });
+      await expect(
+        dialog.getByRole("button", { name: "Confirm G4A87-L12" }),
+      ).toBeDisabled();
+      await expect(
+        dialog.getByRole("button", { name: "Confirm G6A92-L12" }),
+      ).toBeEnabled();
+      await expect(dialog).toContainText("NLM-1041.pdf");
+      await expect(dialog).toContainText("G4A87-L12");
+    } finally {
+      await ownerCtxA.close();
+    }
+
+    // --- Ending B: Accept G4A87-L12 from attachment, then select "I'm not sure" ---
+    const ctxB = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+    });
+    let refB = "";
+    try {
+      const page = await ctxB.newPage();
+      await setupAcceptedPhotoDraft(page);
+
+      // Select "I'm not sure" in Quote assistant.
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Quote assistant" })
+        .click();
+      const firstTurn = page.locator('[data-role="assistant-turn"]').first();
+      await expect(
+        firstTurn.getByRole("button", { name: "I’m not sure" }),
+      ).toBeVisible({ timeout: 15000 });
+      await firstTurn.getByRole("button", { name: "I’m not sure" }).click();
+      await expect(
+        page.getByRole("complementary", { name: "Your request" }),
+      ).toContainText("Not sure", { timeout: 15000 });
+      await waitForCustomerChatIdle(page, 30000);
+
+      // Reload draft to verify withdrawal persists.
+      await page.reload();
+      await expect(
+        page.getByRole("complementary", { name: "Your request" }),
+      ).toContainText("Not sure", { timeout: 15000 });
+
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Enter details directly" })
+        .click();
+      await page.getByLabel("Contact name *").fill("Riley PhotoUnsure");
+      await page
+        .getByLabel("Reply email *")
+        .fill("riley-unsure@photoorder.example");
+      await page.getByLabel("Company (optional)").fill("PhotoOrder Co");
+
+      await page
+        .getByRole("navigation", { name: "Quote request steps" })
+        .getByRole("button", { name: "Review & submit" })
+        .click();
+      await page.getByRole("button", { name: "Submit quote request" }).click();
+      const hero = page.locator(".rfq-receipt-hero");
+      await expect(hero).toBeVisible({ timeout: 20000 });
+      refB = (await hero.getAttribute("data-receipt-reference"))!;
+    } finally {
+      await ctxB.close();
+    }
+
+    const deskB: Workspace = await (await request.get("/api/desk")).json();
+    const quoteB = deskB.quotes.find(
+      (q) => q.email === "riley-unsure@photoorder.example",
+    )!;
+    expect(quoteB).toBeDefined();
+    const revB = quoteB.rev;
+
+    // Server MUST reject BOTH parts and leave quote intact.
+    for (const matchId of ["catalog-G4A87-L12", "catalog-G6A92-L12"]) {
+      const denied = await request.post("/api/desk", {
+        data: {
+          id: quoteB.id,
+          rev: quoteB.rev,
+          action: "confirm",
+          match: matchId,
+        },
+      });
+      expect(denied.status()).toBe(409);
+    }
+    const deskBAfterDeny: Workspace = await (
+      await request.get("/api/desk")
+    ).json();
+    const unchangedB = deskBAfterDeny.quotes.find((q) => q.id === quoteB.id)!;
+    expect(unchangedB.rev).toBe(revB);
+    expect(unchangedB.confirmed).toBeNull();
+    expect(unchangedB.priceCents).toBeNull();
+
+    // Owner reloads and verifies both Confirm buttons are disabled.
+    const ownerCtxB = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+    });
+    try {
+      const ownerPage = await ownerCtxB.newPage();
+      await ownerPage.goto("/");
+      await ownerPage.reload();
+      await ownerPage
+        .getByRole("button", { name: "Quote queue", exact: true })
+        .click();
+      await ownerPage
+        .getByRole("button", { name: new RegExp(refB) })
+        .first()
+        .click();
+      await ownerPage
+        .getByRole("complementary", { name: "Quote context" })
+        .getByRole("button", { name: "Review", exact: true })
+        .click();
+      const dialog = ownerPage.getByRole("dialog", {
+        name: "Review product matches",
+      });
+      await expect(
+        dialog.getByRole("button", { name: "Confirm G4A87-L12" }),
+      ).toBeDisabled();
+      await expect(
+        dialog.getByRole("button", { name: "Confirm G6A92-L12" }),
+      ).toBeDisabled();
+    } finally {
+      await ownerCtxB.close();
+    }
+  });
+
+  test("7. Bug 3 E2E: AI update_request_draft suggestions (suggestion-only after 6 in, mismatched alongside length, and matching 6-inch control) never create selection evidence or enable confirmation", async ({
+    browser,
+    request,
+  }) => {
+    test.setTimeout(180000);
+
+    async function runAiSuggestionCase(options: {
+      email: string;
+      preEnterLength6: boolean;
+      chatPrompt: string;
+    }) {
+      const ctx = await browser.newContext({
+        viewport: { width: 1360, height: 860 },
+      });
+      let ref = "";
+      try {
+        const page = await ctx.newPage();
+        await page.goto("/request-quote");
+
+        // Enter base Watlow details (and optional firm 6 in length) without choosing a part.
+        await page
+          .getByRole("navigation", { name: "Quote request steps" })
+          .getByRole("button", { name: "Enter details directly" })
+          .click();
+        await page
+          .getByLabel("What do you need quoted?")
+          .fill("Two Watlow cartridge heaters for molding press, 240 V.");
+        await page.getByLabel("Manufacturer (optional)").fill("Watlow");
+        if (options.preEnterLength6) {
+          await page.locator("details.rfq-optional-specs summary").click();
+          const lenInput = page.getByLabel("Heater length (in)");
+          await lenInput.fill("6");
+          await lenInput.blur();
+          await expect(
+            page.getByRole("complementary", { name: "Your request" }),
+          ).toContainText("6 in", { timeout: 10000 });
+        }
+        await page.getByLabel("Contact name *").fill("Casey Suggestion");
+        await page.getByLabel("Reply email *").fill(options.email);
+        await page.getByLabel("Company (optional)").fill("SuggestionCheck Co");
+        await page.getByLabel("Quantity *").fill("2");
+
+        // Switch to Quote assistant and trigger the real update_request_draft tool call via the fixture.
+        await page
+          .getByRole("navigation", { name: "Quote request steps" })
+          .getByRole("button", { name: "Quote assistant" })
+          .click();
+        await page.locator("#customer-rfq-input").fill(options.chatPrompt);
+        await page.getByRole("button", { name: "Send message" }).click();
+        await expect(
+          page.locator('[data-role="assistant-turn"]').last(),
+        ).toBeVisible({ timeout: 30000 });
+        await waitForCustomerChatIdle(page, 30000);
+
+        await page
+          .getByRole("navigation", { name: "Quote request steps" })
+          .getByRole("button", { name: "Review & submit" })
+          .click();
+        await page
+          .getByRole("button", { name: "Submit quote request" })
+          .click();
+        const hero = page.locator(".rfq-receipt-hero");
+        await expect(hero).toBeVisible({ timeout: 20000 });
+        ref = (await hero.getAttribute("data-receipt-reference"))!;
+      } finally {
+        await ctx.close();
+      }
+
+      const desk: Workspace = await (await request.get("/api/desk")).json();
+      const saved = desk.quotes.find((q) => q.email === options.email)!;
+      expect(saved).toBeDefined();
+      const initialRev = saved.rev;
+
+      // No customer choice/correction evidence may be created by an AI suggestion.
+      expect(
+        (saved.partEvidence ?? []).some(
+          (e) =>
+            e.kind === "customer_choice" || e.kind === "customer_correction",
+        ),
+      ).toBe(false);
+
+      // Server MUST reject confirmation of BOTH parts and leave quote intact.
+      for (const matchId of ["catalog-G4A87-L12", "catalog-G6A92-L12"]) {
+        const denied = await request.post("/api/desk", {
+          data: {
+            id: saved.id,
+            rev: saved.rev,
+            action: "confirm",
+            match: matchId,
+          },
+        });
+        expect(denied.status()).toBe(409);
+      }
+      const deskAfter: Workspace = await (await request.get("/api/desk")).json();
+      const unchanged = deskAfter.quotes.find((q) => q.id === saved.id)!;
+      expect(unchanged.rev).toBe(initialRev);
+      expect(unchanged.confirmed).toBeNull();
+      expect(unchanged.priceCents).toBeNull();
+
+      return { ref, saved };
+    }
+
+    // 7A: Suggestion-only tool call after customer entered firm 6 inches -> G4A87-L12 must NOT be eligible.
+    const caseA = await runAiSuggestionCase({
+      email: "ai-suggest-after6@suggestion.example",
+      preEnterLength6: true,
+      chatPrompt: "Please suggest only G4A87-L12 for comparison.",
+    });
+    expect(caseA.saved.measurements?.length?.numericValue).toBe(6);
+
+    // 7B: Suggestion delivered alongside length (mismatched G4A87-L12 with length 6 in).
+    await runAiSuggestionCase({
+      email: "ai-suggest-with-len-g4@suggestion.example",
+      preEnterLength6: false,
+      chatPrompt: "Please suggest G4A87-L12 with length 6 in for reference.",
+    });
+
+    // 7C (Control): Matching 6-inch suggestion delivered alongside length 6 in -> STILL needs a customer choice!
+    const caseC = await runAiSuggestionCase({
+      email: "ai-suggest-with-len-g6@suggestion.example",
+      preEnterLength6: false,
+      chatPrompt: "Please suggest G6A92-L12 with length 6 in for reference.",
+    });
+
+    // Verify in Owner UI on the control case that both Confirm buttons stay disabled.
+    const ownerCtx = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+    });
+    try {
+      const ownerPage = await ownerCtx.newPage();
+      await ownerPage.goto("/");
+      await ownerPage
+        .getByRole("button", { name: "Quote queue", exact: true })
+        .click();
+      await ownerPage
+        .getByRole("button", { name: new RegExp(caseC.ref) })
+        .first()
+        .click();
+      await ownerPage
+        .getByRole("complementary", { name: "Quote context" })
+        .getByRole("button", { name: "Review", exact: true })
+        .click();
+      const dialog = ownerPage.getByRole("dialog", {
+        name: "Review product matches",
+      });
+      await expect(
+        dialog.getByRole("button", { name: "Confirm G4A87-L12" }),
+      ).toBeDisabled();
+      await expect(
+        dialog.getByRole("button", { name: "Confirm G6A92-L12" }),
+      ).toBeDisabled();
+    } finally {
+      await ownerCtx.close();
     }
   });
 });
