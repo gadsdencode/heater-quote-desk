@@ -6,7 +6,7 @@ import {
 } from "@copilotkit/runtime/v2";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
-import { getAuthUserFromHeaders } from "@/lib/auth";
+import { getOptionalAuthUserFromHeaders } from "@/lib/auth";
 import {
   customerHistoryLookupParamsSchema,
   searchCustomerSavedRequests,
@@ -335,7 +335,7 @@ function createCustomerHandler() {
 
   const runtime = new CopilotRuntime({
     identifyUser: async (request) => {
-      const authUser = await getAuthUserFromHeaders(request.headers);
+      const authUser = await getOptionalAuthUserFromHeaders(request.headers);
       const session = await resolveCustomerSession(request, authUser);
       if (!session) {
         return { id: "anonymous-customer", name: "Customer" };
@@ -351,7 +351,7 @@ function createCustomerHandler() {
     }),
     agents: async ({ request }) => {
       // Derive verified customer identity strictly from the server session on every call.
-      const authUser = await getAuthUserFromHeaders(request.headers);
+      const authUser = await getOptionalAuthUserFromHeaders(request.headers);
       const verifiedCustomer = isVerifiedCustomer(authUser) ? authUser : null;
       const session = await resolveCustomerSession(request, authUser);
       const threadId = await extractThreadId(request);
@@ -423,7 +423,7 @@ async function dispatch(req: Request) {
     let forwardReq = req;
 
     if (!isInfo) {
-      const authUser = await getAuthUserFromHeaders(req.headers);
+      const authUser = await getOptionalAuthUserFromHeaders(req.headers);
       const session = await requireCustomerSession(req, authUser);
       if (req.method === "POST") {
         if (pathname.endsWith("/run")) {

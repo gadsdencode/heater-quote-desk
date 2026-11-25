@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { getAuthUserFromHeaders } from "@/lib/auth";
+import { getOptionalAuthUserFromHeaders } from "@/lib/auth";
 import { publicFailure, publicGuard } from "@/lib/http";
 import { modelServer } from "@/lib/model-server";
 import { isVerifiedCustomer } from "@/lib/owner-auth";
@@ -14,6 +14,7 @@ import {
 } from "@/lib/customer-rfq";
 import { checkPublicRateLimit, clientIpFromRequest } from "@/lib/rate-limit";
 import {
+  chatThreadHasMessages,
   getCustomerLinkForDraft,
   patchCustomerDraft,
   startNewCustomerDraft,
@@ -24,7 +25,7 @@ export const dynamic = "force-dynamic";
 export async function GET(req: Request) {
   try {
     publicGuard(req);
-    const authUser = await getAuthUserFromHeaders(req.headers);
+    const authUser = await getOptionalAuthUserFromHeaders(req.headers);
     const existing = await resolveCustomerSession(req, authUser);
     if (!existing) {
       checkPublicRateLimit({
@@ -46,6 +47,9 @@ export async function GET(req: Request) {
         linkedRequestId = link.quoteId;
       }
     }
+    const hasEarlierMessages = existing
+      ? await chatThreadHasMessages(draft.id)
+      : false;
 
     const headers: Record<string, string> = {
       "Cache-Control": "private, no-store",
@@ -58,6 +62,7 @@ export async function GET(req: Request) {
         draft: toCustomerSafeDraft(draft),
         aiAvailable: Boolean(modelServer()),
         linkedRequestId,
+        hasEarlierMessages,
       },
       { headers },
     );
@@ -95,7 +100,7 @@ export async function PATCH(req: Request) {
 export async function POST(req: Request) {
   try {
     publicGuard(req);
-    const authUser = await getAuthUserFromHeaders(req.headers);
+    const authUser = await getOptionalAuthUserFromHeaders(req.headers);
     const session = await requireCustomerSession(req, authUser);
     checkPublicRateLimit({
       bucket: "rfq-draft-new",
@@ -120,6 +125,7 @@ export async function POST(req: Request) {
           draft: toCustomerSafeDraft(fresh),
           aiAvailable: Boolean(modelServer()),
           linkedRequestId: null,
+          hasEarlierMessages: false,
         },
         { headers: { "Cache-Control": "private, no-store" } },
       );

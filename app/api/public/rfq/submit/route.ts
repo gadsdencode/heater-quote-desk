@@ -1,4 +1,4 @@
-import { getAuthUserFromHeaders } from "@/lib/auth";
+import { getOptionalAuthUserFromHeaders } from "@/lib/auth";
 import { publicFailure, publicGuard } from "@/lib/http";
 import { isVerifiedCustomer } from "@/lib/owner-auth";
 import { requireCustomerSession } from "@/lib/customer-session";
@@ -14,7 +14,7 @@ export const dynamic = "force-dynamic";
 export async function POST(req: Request) {
   try {
     publicGuard(req);
-    const authUser = await getAuthUserFromHeaders(req.headers);
+    const authUser = await getOptionalAuthUserFromHeaders(req.headers);
     const session = await requireCustomerSession(req, authUser);
     checkPublicRateLimit({
       bucket: "rfq-submit",

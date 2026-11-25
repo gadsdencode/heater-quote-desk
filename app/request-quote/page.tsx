@@ -1,10 +1,10 @@
 import type { Metadata } from "next";
-import { getServerAuthUser } from "@/lib/auth";
+import { getOptionalServerAuthUser } from "@/lib/auth";
 import { modelServer } from "@/lib/model-server";
 import { isPublicIntakeOnly, isVerifiedCustomer } from "@/lib/owner-auth";
 import { getCustomerSessionFromServerCookies } from "@/lib/customer-session";
 import { toCustomerSafeDraft } from "@/lib/customer-rfq";
-import { getCustomerLinkForDraft } from "@/lib/store";
+import { chatThreadHasMessages, getCustomerLinkForDraft } from "@/lib/store";
 import { CustomerIntake } from "@/components/customer-intake";
 
 export const dynamic = "force-dynamic";
@@ -19,17 +19,19 @@ export default async function RequestQuotePage() {
   const publicOnly = isPublicIntakeOnly();
   let authUser = null;
   try {
-    authUser = await getServerAuthUser();
+    authUser = await getOptionalServerAuthUser();
   } catch {
     // Allow guest intake to render if auth storage check throws transiently.
   }
 
   let initialDraft = null;
   let initialLinkedRequestId: string | null = null;
+  let initialHasEarlierMessages = false;
   try {
     const existing = await getCustomerSessionFromServerCookies(authUser);
     if (existing) {
       initialDraft = toCustomerSafeDraft(existing.draft);
+      initialHasEarlierMessages = await chatThreadHasMessages(existing.draft.id);
       if (existing.draft.status === "submitted" && isVerifiedCustomer(authUser)) {
         const link = await getCustomerLinkForDraft(existing.draft.id);
         if (link && link.userId === authUser.id) {
@@ -47,6 +49,7 @@ export default async function RequestQuotePage() {
       initialAiAvailable={Boolean(modelServer())}
       initialUser={authUser}
       initialLinkedRequestId={initialLinkedRequestId}
+      initialHasEarlierMessages={initialHasEarlierMessages}
       publicIntakeOnly={publicOnly}
     />
   );

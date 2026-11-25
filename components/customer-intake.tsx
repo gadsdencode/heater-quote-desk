@@ -386,16 +386,21 @@ export function CustomerIntake({
   initialAiAvailable,
   initialUser = null,
   initialLinkedRequestId = null,
+  initialHasEarlierMessages = false,
   publicIntakeOnly = false,
 }: {
   initialDraft: CustomerSafeDraft | null;
   initialAiAvailable: boolean;
   initialUser?: ClientAuthUser | null;
   initialLinkedRequestId?: string | null;
+  initialHasEarlierMessages?: boolean;
   publicIntakeOnly?: boolean;
 }) {
   const [draft, setDraft] = useState<CustomerSafeDraft | null>(initialDraft);
   const [aiAvailable, setAiAvailable] = useState<boolean>(initialAiAvailable);
+  const [hasEarlierMessages, setHasEarlierMessages] = useState<boolean>(
+    initialHasEarlierMessages,
+  );
   const [user, setUser] = useState<ClientAuthUser | null>(initialUser);
   const [linkedRequestId, setLinkedRequestId] = useState<string | null>(
     initialLinkedRequestId,
@@ -504,6 +509,9 @@ export function CustomerIntake({
       const res = await fetchCustomerDraft();
       setDraft(res.draft);
       setAiAvailable(res.aiAvailable);
+      if (typeof res.hasEarlierMessages === "boolean") {
+        setHasEarlierMessages(res.hasEarlierMessages);
+      }
       if (res.linkedRequestId !== undefined) {
         setLinkedRequestId(res.linkedRequestId ?? null);
       }
@@ -902,6 +910,7 @@ export function CustomerIntake({
       const res = await startNewCustomerDraftApi();
       setDraft(res.draft);
       setAiAvailable(res.aiAvailable);
+      setHasEarlierMessages(false);
       setLinkedRequestId(null);
       syncLocalSpecInputs(res.draft);
       setSpecsExpanded(false);
@@ -1222,6 +1231,7 @@ export function CustomerIntake({
                     key={draft.id}
                     draft={draft}
                     busy={busy}
+                    hasEarlierMessages={hasEarlierMessages}
                     isAuthenticatedCustomer={Boolean(
                       user && user.role === "customer" && user.emailVerified,
                     )}

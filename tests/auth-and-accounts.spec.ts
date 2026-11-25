@@ -1295,4 +1295,75 @@ test.describe("Guest-first access, owner sign-in, optional customer accounts & s
       await rm(mailboxDir, { recursive: true, force: true }).catch(() => {});
     }
   });
+
+  test("5. First-time visitor never sees misleading 'Could not load earlier messages' on connect failure, no duplicate error banner, and returning visitor with history gets accurate restore copy", async ({
+    browser,
+  }) => {
+    test.setTimeout(120000);
+    const ctx = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+    });
+    try {
+      const page = await ctx.newPage();
+
+      // 1) Simulate a connect failure on a brand-new first-time guest draft (zero prior messages)
+      let blockConnect = true;
+      await page.route("**/api/public/rfq/copilot/**", async (route) => {
+        if (blockConnect && route.request().url().includes("/connect")) {
+          await route.fulfill({
+            status: 503,
+            contentType: "application/json",
+            body: JSON.stringify({
+              error: "Temporary connection error",
+            }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.goto("/");
+      const errorCard = page.locator(".history-error-stage");
+      await expect(errorCard).toBeVisible({ timeout: 20000 });
+      await expect(errorCard).toContainText(
+        "The quote assistant couldn’t connect right now",
+      );
+      await expect(errorCard).not.toContainText(/earlier messages/i);
+      // No duplicate top banner when the center stage already shows the connection error
+      await expect(page.locator(".demo-error")).toHaveCount(0);
+
+      // 2) Unblock connect and click Retry -> recovers cleanly into the welcome state
+      blockConnect = false;
+      await errorCard.getByRole("button", { name: "Retry" }).click();
+      await expect(
+        page.getByRole("heading", { name: "What can we help you quote?" }),
+      ).toBeVisible({ timeout: 20000 });
+
+      // 3) Send one real message so this draft genuinely HAS earlier messages
+      await page
+        .locator("#customer-rfq-input")
+        .fill("Need two Watlow cartridge heaters for molding press.");
+      await page.getByRole("button", { name: "Send message" }).click();
+      await expect(
+        page.locator('[data-role="assistant-turn"]').last(),
+      ).toBeVisible({ timeout: 30000 });
+      await waitForCustomerChatIdle(page, 30000);
+
+      // 4) Reload with connect blocked -> now it accurately says "Could not load earlier messages" with no duplicate banner
+      blockConnect = true;
+      await page.reload();
+      await expect(errorCard).toBeVisible({ timeout: 20000 });
+      await expect(errorCard).toContainText("Could not load earlier messages");
+      await expect(page.locator(".demo-error")).toHaveCount(0);
+
+      // 5) Retry with connect restored -> earlier messages come back cleanly
+      blockConnect = false;
+      await errorCard.getByRole("button", { name: "Retry" }).click();
+      await expect(
+        page.locator('[data-role="customer-turn"]').first(),
+      ).toContainText("Watlow cartridge heaters", { timeout: 20000 });
+    } finally {
+      await ctx.close();
+    }
+  });
 });

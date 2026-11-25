@@ -1119,6 +1119,11 @@ export async function getChatThread(
   }
 }
 
+export async function chatThreadHasMessages(threadId: string): Promise<boolean> {
+  const thread = await getChatThread(threadId);
+  return Boolean(thread && thread.messages.length > 0);
+}
+
 export async function getChatRun(
   threadId: string,
   runId: string,
