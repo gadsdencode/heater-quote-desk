@@ -50,6 +50,10 @@ import {
   type TrackedField,
   type ValueProvenance,
 } from "@/lib/customer-rfq";
+import {
+  formatMeasurement,
+  normalizeTrackedMeasurement,
+} from "@/lib/domain";
 
 const CustomerCopilot = dynamic(() => import("./customer-copilot"), {
   ssr: false,
@@ -248,9 +252,13 @@ function RequestSummaryRail({
               <dt>Length</dt>
               <dd>
                 <span>
-                  {draft.lengthValue.provenance === "unknown"
-                    ? "Not sure"
-                    : draft.lengthValue.value}
+                  {formatMeasurement(draft.lengthValue, {
+                    fallbackUnit:
+                      draft.lengthValue.unit === undefined
+                        ? draft.dimensionsUnit
+                        : null,
+                    unknownLabel: "Not sure",
+                  })}
                 </span>
                 {draft.lengthValue.provenance === "customer_uncertain" && (
                   <span className="rfq-rail-pill uncertain">Uncertain</span>
@@ -262,7 +270,20 @@ function RequestSummaryRail({
           {draft.diameterValue && (
             <div>
               <dt>Diameter</dt>
-              <dd>{draft.diameterValue.value}</dd>
+              <dd>
+                <span>
+                  {formatMeasurement(draft.diameterValue, {
+                    fallbackUnit:
+                      draft.diameterValue.unit === undefined
+                        ? draft.dimensionsUnit
+                        : null,
+                    unknownLabel: "Not sure",
+                  })}
+                </span>
+                {draft.diameterValue.provenance === "customer_uncertain" && (
+                  <span className="rfq-rail-pill uncertain">Uncertain</span>
+                )}
+              </dd>
             </div>
           )}
 
@@ -392,15 +413,34 @@ export function CustomerIntake({
   const [lengthText, setLengthText] = useState(
     initialDraft?.lengthValue?.provenance === "unknown"
       ? ""
-      : (initialDraft?.lengthValue?.value ?? ""),
+      : initialDraft?.lengthValue
+        ? formatMeasurement(initialDraft.lengthValue, {
+            fallbackUnit:
+              initialDraft.lengthValue.unit === undefined
+                ? initialDraft.dimensionsUnit
+                : null,
+          })
+        : "",
   );
   const [diameterText, setDiameterText] = useState(
-    initialDraft?.diameterValue?.value ?? "",
+    initialDraft?.diameterValue
+      ? formatMeasurement(initialDraft.diameterValue, {
+          fallbackUnit:
+            initialDraft.diameterValue.unit === undefined
+              ? initialDraft.dimensionsUnit
+              : null,
+        })
+      : "",
   );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const itemSectionRef = useRef<HTMLElement>(null);
   const contactSectionRef = useRef<HTMLElement>(null);
+  const lengthInputFocusedRef = useRef(false);
+  const diameterInputFocusedRef = useRef(false);
+  const latestDraftRef = useRef<CustomerSafeDraft | null>(initialDraft);
+  latestDraftRef.current = draft;
+  const patchSeqRef = useRef(0);
   const patchQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const pendingPatchRef = useRef<CustomerDraftPatch>({});
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -410,10 +450,28 @@ export function CustomerIntake({
     setQtyText(String(d.quantity));
     setVoltageText(d.voltage?.value ?? "");
     setWattageText(d.wattage?.value ?? "");
-    setLengthText(
-      d.lengthValue?.provenance === "unknown" ? "" : (d.lengthValue?.value ?? ""),
-    );
-    setDiameterText(d.diameterValue?.value ?? "");
+    if (!lengthInputFocusedRef.current) {
+      setLengthText(
+        d.lengthValue?.provenance === "unknown"
+          ? ""
+          : d.lengthValue
+            ? formatMeasurement(d.lengthValue, {
+                fallbackUnit:
+                  d.lengthValue.unit === undefined ? d.dimensionsUnit : null,
+              })
+            : "",
+      );
+    }
+    if (!diameterInputFocusedRef.current) {
+      setDiameterText(
+        d.diameterValue
+          ? formatMeasurement(d.diameterValue, {
+              fallbackUnit:
+                d.diameterValue.unit === undefined ? d.dimensionsUnit : null,
+            })
+          : "",
+      );
+    }
     if (
       d.voltage ||
       d.wattage ||
@@ -455,20 +513,27 @@ export function CustomerIntake({
 
   const patchDraft = useCallback(
     (patch: CustomerDraftPatch): Promise<CustomerSafeDraft | null> => {
+      const seq = ++patchSeqRef.current;
       const run = async (): Promise<CustomerSafeDraft | null> => {
         setErr("");
         try {
           const res = await patchCustomerDraftApi(patch);
-          const remaining = pendingPatchRef.current;
-          const mergedDraft: CustomerSafeDraft =
-            Object.keys(remaining).length > 0
-              ? { ...res.draft, ...(remaining as Partial<CustomerSafeDraft>) }
-              : res.draft;
-          setDraft(mergedDraft);
-          if (Object.keys(remaining).length === 0) {
-            syncLocalSpecInputs(res.draft);
+          // Only apply server response to React state if no newer patch has been queued,
+          // preventing an older in-flight PATCH from clobbering newer edits under latency.
+          if (seq === patchSeqRef.current) {
+            const remaining = pendingPatchRef.current;
+            const mergedDraft: CustomerSafeDraft =
+              Object.keys(remaining).length > 0
+                ? { ...res.draft, ...(remaining as Partial<CustomerSafeDraft>) }
+                : res.draft;
+            latestDraftRef.current = mergedDraft;
+            setDraft(mergedDraft);
+            if (Object.keys(remaining).length === 0) {
+              syncLocalSpecInputs(res.draft);
+            }
+            return mergedDraft;
           }
-          return mergedDraft;
+          return res.draft;
         } catch (e) {
           setErr((e as Error).message);
           return null;
@@ -692,18 +757,24 @@ export function CustomerIntake({
           };
           break;
         case "length":
-          patch.lengthValue = {
-            value: suggestion.suggestedValue,
-            provenance: "customer_confirmed",
-            note: `Confirmed from ${suggestion.fileName}`,
-          };
+          patch.lengthValue = normalizeTrackedMeasurement(
+            {
+              value: suggestion.suggestedValue,
+              provenance: "customer_confirmed",
+              note: `Confirmed from ${suggestion.fileName}`,
+            },
+            null,
+          );
           break;
         case "diameter":
-          patch.diameterValue = {
-            value: suggestion.suggestedValue,
-            provenance: "customer_confirmed",
-            note: `Confirmed from ${suggestion.fileName}`,
-          };
+          patch.diameterValue = normalizeTrackedMeasurement(
+            {
+              value: suggestion.suggestedValue,
+              provenance: "customer_confirmed",
+              note: `Confirmed from ${suggestion.fileName}`,
+            },
+            null,
+          );
           break;
         case "earlierOrderRef":
           patch.earlierOrderRef = suggestion.suggestedValue;
@@ -734,9 +805,11 @@ export function CustomerIntake({
   );
 
   async function handleSubmitRequest() {
-    if (!draft || submitting) return;
+    if (!latestDraftRef.current || submitting) return;
     await flushPendingPatch();
     await patchQueueRef.current;
+    const current = latestDraftRef.current;
+    if (!current) return;
 
     setSubmitting(true);
     setErr("");
@@ -744,24 +817,30 @@ export function CustomerIntake({
     try {
       // Push latest local contact/item fields before final submit in case a debounce was cleared.
       await patchCustomerDraftApi({
-        title: draft.title,
-        titleManuallyEdited: draft.titleManuallyEdited,
-        description: draft.description,
-        manufacturer: draft.manufacturer,
-        partNumber: draft.partNumber,
-        partNumberUnknown: draft.partNumberUnknown,
-        machine: draft.machine,
-        earlierOrderRef: draft.earlierOrderRef,
-        neededByDate: draft.neededByDate,
-        multipleItemsFlagged: draft.multipleItemsFlagged,
-        additionalItemsNote: draft.additionalItemsNote,
-        contactName: draft.contactName,
-        contactEmail: draft.contactEmail,
-        company: draft.company,
-        phone: draft.phone,
-        quantity: draft.quantity,
+        title: current.title,
+        titleManuallyEdited: current.titleManuallyEdited,
+        description: current.description,
+        manufacturer: current.manufacturer,
+        partNumber: current.partNumber,
+        partNumberUnknown: current.partNumberUnknown,
+        machine: current.machine,
+        voltage: current.voltage,
+        wattage: current.wattage,
+        lengthValue: current.lengthValue,
+        diameterValue: current.diameterValue,
+        dimensionsUnit: current.dimensionsUnit,
+        earlierOrderRef: current.earlierOrderRef,
+        neededByDate: current.neededByDate,
+        multipleItemsFlagged: current.multipleItemsFlagged,
+        additionalItemsNote: current.additionalItemsNote,
+        contactName: current.contactName,
+        contactEmail: current.contactEmail,
+        company: current.company,
+        phone: current.phone,
+        quantity: current.quantity,
       });
       const res = await submitCustomerDraftApi();
+      latestDraftRef.current = res.draft;
       setDraft(res.draft);
       syncLocalSpecInputs(res.draft);
       setView("review");
@@ -1627,18 +1706,48 @@ export function CustomerIntake({
                                     placeholder={
                                       draft.lengthValue?.provenance === "unknown"
                                         ? "Marked as I’m not sure"
-                                        : `e.g. 6 ${draft.dimensionsUnit}`
+                                        : draft.dimensionsUnit === "mm"
+                                          ? "e.g. 152.4 mm"
+                                          : "e.g. 6 in"
                                     }
+                                    onFocus={() => {
+                                      lengthInputFocusedRef.current = true;
+                                    }}
+                                    onBlur={() => {
+                                      lengthInputFocusedRef.current = false;
+                                      if (
+                                        draft.lengthValue &&
+                                        draft.lengthValue.provenance !== "unknown"
+                                      ) {
+                                        setLengthText(
+                                          formatMeasurement(draft.lengthValue, {
+                                            fallbackUnit:
+                                              draft.lengthValue.unit === undefined
+                                                ? draft.dimensionsUnit
+                                                : null,
+                                          }),
+                                        );
+                                      }
+                                    }}
                                     onChange={(e) => {
                                       const val = e.target.value;
                                       setLengthText(val);
-                                      scheduleFieldPatch("lengthValue", {
-                                        lengthValue: val.trim()
-                                          ? {
+                                      const parsed = val.trim()
+                                        ? normalizeTrackedMeasurement(
+                                            {
                                               value: val.trim(),
                                               provenance: "customer_provided",
-                                            }
-                                          : null,
+                                            },
+                                            draft.dimensionsUnit,
+                                          )
+                                        : null;
+                                      setDraft((prev) =>
+                                        prev
+                                          ? { ...prev, lengthValue: parsed }
+                                          : prev,
+                                      );
+                                      scheduleFieldPatch("lengthValue", {
+                                        lengthValue: parsed,
                                       });
                                     }}
                                   />
@@ -1655,10 +1764,21 @@ export function CustomerIntake({
                                       void patchDraft({
                                         lengthValue: {
                                           value: "Unknown",
+                                          numericValue: null,
+                                          unit: null,
                                           provenance: "unknown",
                                           note: "Customer not sure of heater length",
                                         },
                                         suggestedCatalogPart: null,
+                                        customerSelection: {
+                                          kind: "withdrawal",
+                                          part: null,
+                                          lengthIn: null,
+                                          wording:
+                                            "Customer not sure of heater length",
+                                          source: "Customer intake form",
+                                          recordedAt: new Date().toISOString(),
+                                        },
                                       });
                                     }}
                                   >
@@ -1672,17 +1792,49 @@ export function CustomerIntake({
                                 Diameter ({draft.dimensionsUnit})
                                 <input
                                   value={diameterText}
-                                  placeholder={`e.g. 0.375 ${draft.dimensionsUnit}`}
+                                  placeholder={
+                                    draft.dimensionsUnit === "mm"
+                                      ? "e.g. 9.525 mm"
+                                      : "e.g. 0.375 in"
+                                  }
+                                  onFocus={() => {
+                                    diameterInputFocusedRef.current = true;
+                                  }}
+                                  onBlur={() => {
+                                    diameterInputFocusedRef.current = false;
+                                    if (
+                                      draft.diameterValue &&
+                                      draft.diameterValue.provenance !== "unknown"
+                                    ) {
+                                      setDiameterText(
+                                        formatMeasurement(draft.diameterValue, {
+                                          fallbackUnit:
+                                            draft.diameterValue.unit === undefined
+                                              ? draft.dimensionsUnit
+                                              : null,
+                                        }),
+                                      );
+                                    }
+                                  }}
                                   onChange={(e) => {
                                     const val = e.target.value;
                                     setDiameterText(val);
-                                    scheduleFieldPatch("diameterValue", {
-                                      diameterValue: val.trim()
-                                        ? {
+                                    const parsed = val.trim()
+                                      ? normalizeTrackedMeasurement(
+                                          {
                                             value: val.trim(),
                                             provenance: "customer_provided",
-                                          }
-                                        : null,
+                                          },
+                                          draft.dimensionsUnit,
+                                        )
+                                      : null;
+                                    setDraft((prev) =>
+                                      prev
+                                        ? { ...prev, diameterValue: parsed }
+                                        : prev,
+                                    );
+                                    scheduleFieldPatch("diameterValue", {
+                                      diameterValue: parsed,
                                     });
                                   }}
                                 />
@@ -2130,20 +2282,28 @@ export function CustomerIntake({
 
                       <ul className="rfq-detail-list">
                         {[
-                          { label: "Voltage", field: draft.voltage },
-                          { label: "Wattage", field: draft.wattage },
-                          { label: "Length", field: draft.lengthValue },
-                          { label: "Diameter", field: draft.diameterValue },
+                          { label: "Voltage", field: draft.voltage, isMeasurement: false },
+                          { label: "Wattage", field: draft.wattage, isMeasurement: false },
+                          { label: "Length", field: draft.lengthValue, isMeasurement: true },
+                          { label: "Diameter", field: draft.diameterValue, isMeasurement: true },
                         ]
                           .filter((x) => x.field !== null)
-                          .map(({ label, field }) => {
+                          .map(({ label, field, isMeasurement }) => {
                             const badge = provenanceBadge(field!.provenance);
+                            const displayVal = isMeasurement
+                              ? formatMeasurement(field!, {
+                                  fallbackUnit:
+                                    field!.unit === undefined
+                                      ? draft.dimensionsUnit
+                                      : null,
+                                  unknownLabel: "I’m not sure",
+                                })
+                              : field!.provenance === "unknown"
+                                ? "I’m not sure"
+                                : field!.value;
                             return (
                               <li key={label}>
-                                <b>{label}:</b>{" "}
-                                {field!.provenance === "unknown"
-                                  ? "I’m not sure"
-                                  : field!.value}{" "}
+                                <b>{label}:</b> {displayVal}{" "}
                                 <span
                                   className={"rfq-origin-tag " + badge.tone}
                                 >

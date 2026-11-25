@@ -41,6 +41,11 @@ import type {
   TrackedField,
 } from "@/lib/customer-rfq";
 import { publicCatalogLookupParamsSchema } from "@/lib/customer-rfq";
+import {
+  formatMeasurement,
+  measurementToInches,
+  normalizeTrackedMeasurement,
+} from "@/lib/domain";
 import { Button } from "./ui/button";
 import {
   BrandMark,
@@ -340,6 +345,29 @@ function PublicCatalogCard({
   const { draft, busy, onPatchDraft } = useCustomerScene();
   const { sendQuickReply } = useCustomerSession();
   const [chosen, setChosen] = useState<string | null>(null);
+  const recordedSeenRef = useRef<string>("");
+
+  const parsed = useMemo(
+    () => (status === "complete" ? parsePublicCatalogResult(result) : null),
+    [status, result],
+  );
+
+  // Record catalog candidates that the customer has seen (never makes them eligible on its own).
+  useEffect(() => {
+    if (!parsed || parsed.candidates.length === 0 || draft.status !== "draft") {
+      return;
+    }
+    const parts = parsed.candidates.map((c) => c.part);
+    const key = parts.join(",");
+    if (recordedSeenRef.current === key) return;
+    const alreadySeen = new Set(draft.seenCatalogParts ?? []);
+    if (parts.every((p) => alreadySeen.has(p))) {
+      recordedSeenRef.current = key;
+      return;
+    }
+    recordedSeenRef.current = key;
+    void onPatchDraft({ seenCatalogParts: parts });
+  }, [parsed, draft.status, draft.seenCatalogParts, onPatchDraft]);
 
   if (status === "inProgress" || status === "executing") {
     return (
@@ -349,7 +377,6 @@ function PublicCatalogCard({
     );
   }
 
-  const parsed = parsePublicCatalogResult(result);
   if (!parsed || parsed.candidates.length === 0) {
     return (
       <div className="inline-card">
@@ -367,30 +394,60 @@ function PublicCatalogCard({
 
   async function pickLength(lengthIn: number | "unknown") {
     if (busy || draft.status !== "draft") return;
+    const now = new Date().toISOString();
     if (lengthIn === "unknown") {
       setChosen("unknown");
       await onPatchDraft({
         lengthValue: {
           value: "Unknown",
+          numericValue: null,
+          unit: null,
           provenance: "unknown",
           note: "Customer not sure of heater length",
         },
         suggestedCatalogPart: null,
+        customerSelection: {
+          kind: "withdrawal",
+          part: null,
+          lengthIn: null,
+          wording: "I’m not sure which length it was.",
+          source: "Public catalog length selector",
+          recordedAt: now,
+        },
       });
       sendQuickReply("I’m not sure which length it was.");
       return;
     }
     const matched = parsed?.candidates.find((c) => c.lengthIn === lengthIn);
     setChosen(`${lengthIn}-inch`);
+    // Catalog dimensions are explicitly in inches regardless of the form's unit selector.
     await onPatchDraft({
       lengthValue: {
         value: `${lengthIn} in`,
+        numericValue: lengthIn,
+        unit: "in",
         provenance: "customer_provided",
       },
       suggestedCatalogPart: matched?.part ?? null,
+      customerSelection: {
+        kind: "explicit_choice",
+        part: matched?.part ?? null,
+        lengthIn,
+        wording: `Selected ${lengthIn}-inch heater${matched ? ` (${matched.part})` : ""}`,
+        source: matched?.source ?? "Public Watlow catalog",
+        ...(matched?.url ? { sourceUrl: matched.url } : {}),
+        recordedAt: now,
+      },
     });
     sendQuickReply(`It was the ${lengthIn}-inch heater.`);
   }
+
+  const formattedRecordedLength = draft.lengthValue
+    ? formatMeasurement(draft.lengthValue, {
+        fallbackUnit:
+          draft.lengthValue.unit === undefined ? draft.dimensionsUnit : null,
+      })
+    : "";
 
   return (
     <div className="rfq-catalog-block">
@@ -429,8 +486,8 @@ function PublicCatalogCard({
             <p className="review-note">
               {chosen === "unknown" || draft.lengthValue?.provenance === "unknown"
                 ? "Marked length as unknown — our team will verify this with you."
-                : draft.lengthValue?.value
-                  ? `Recorded ${draft.lengthValue.value} (customer provided). Our team will verify final part fit.`
+                : formattedRecordedLength
+                  ? `Recorded ${formattedRecordedLength} (customer provided). Our team will verify final part fit.`
                   : "Recorded in Your request."}
             </p>
           )}
@@ -872,6 +929,7 @@ function CustomerTranscript({
                 disabled={
                   !composerText.trim() ||
                   draft.status === "submitted" ||
+                  Boolean(isConnecting) ||
                   (!historyError && !onSubmitMessage)
                 }
                 title="Send message"
@@ -1110,19 +1168,70 @@ function CustomerAgentSurface({
             `Wattage: ${watt.value}${watt.provenance === "customer_uncertain" ? " (uncertain clue)" : ""}`,
           );
         }
-        const len = toTrackedField(args.length);
-        if (len) {
-          patch.lengthValue = len;
-          applied.push(
-            len.provenance === "unknown"
-              ? "Length: Unknown (team to verify)"
-              : `Length: ${len.value}${len.provenance === "customer_uncertain" ? " (uncertain clue)" : ""}`,
+        const lenRaw = toTrackedField(args.length);
+        const unitForPatch = args.dimensionsUnit ?? cur.dimensionsUnit;
+        if (lenRaw) {
+          const normalizedLen = normalizeTrackedMeasurement(
+            lenRaw,
+            unitForPatch,
           );
+          patch.lengthValue = normalizedLen;
+          applied.push(
+            normalizedLen.provenance === "unknown"
+              ? "Length: Unknown (team to verify)"
+              : `Length: ${formatMeasurement(normalizedLen)}${normalizedLen.provenance === "customer_uncertain" ? " (uncertain clue)" : ""}`,
+          );
+          if (normalizedLen.provenance === "unknown") {
+            patch.suggestedCatalogPart = null;
+            patch.customerSelection = {
+              kind: "withdrawal",
+              part: null,
+              lengthIn: null,
+              wording:
+                lastCustomerMessageRef.current.trim() ||
+                normalizedLen.note ||
+                "Customer not sure of heater length",
+              source: "Customer chat",
+              recordedAt: new Date().toISOString(),
+            };
+          } else if (
+            (normalizedLen.provenance === "customer_provided" ||
+              normalizedLen.provenance === "customer_confirmed") &&
+            args.suggestedCatalogPart
+          ) {
+            const existingPart = cur.customerSelection?.part ?? null;
+            // Preserve richer catalog card source when quick-reply echoes the same selection.
+            if (
+              !(
+                existingPart &&
+                existingPart === args.suggestedCatalogPart &&
+                cur.customerSelection?.kind === "explicit_choice"
+              )
+            ) {
+              patch.customerSelection = {
+                kind:
+                  existingPart && existingPart !== args.suggestedCatalogPart
+                    ? "correction"
+                    : "explicit_choice",
+                part: args.suggestedCatalogPart,
+                lengthIn: measurementToInches(normalizedLen),
+                wording:
+                  lastCustomerMessageRef.current.trim() ||
+                  `Customer chose ${formatMeasurement(normalizedLen)}`,
+                source: "Customer chat",
+                recordedAt: new Date().toISOString(),
+              };
+            }
+          }
         }
-        const dia = toTrackedField(args.diameter);
-        if (dia) {
-          patch.diameterValue = dia;
-          applied.push(`Diameter: ${dia.value}`);
+        const diaRaw = toTrackedField(args.diameter);
+        if (diaRaw) {
+          const normalizedDia = normalizeTrackedMeasurement(
+            diaRaw,
+            unitForPatch,
+          );
+          patch.diameterValue = normalizedDia;
+          applied.push(`Diameter: ${formatMeasurement(normalizedDia)}`);
         }
         if (args.dimensionsUnit) {
           patch.dimensionsUnit = args.dimensionsUnit;
