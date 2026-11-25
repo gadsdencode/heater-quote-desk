@@ -66,6 +66,7 @@ export type CustomerIntakeTarget =
 export type CustomerCopilotProps = {
   draft: CustomerSafeDraft;
   busy: boolean;
+  hasEarlierMessages?: boolean;
   isAuthenticatedCustomer?: boolean;
   onPatchDraft: (patch: CustomerDraftPatch) => Promise<CustomerSafeDraft | null>;
   onRefreshDraft: () => Promise<void>;
@@ -74,10 +75,16 @@ export type CustomerCopilotProps = {
   onDismissOcrSuggestion: (suggestionId: string) => Promise<void>;
 };
 
+type CustomerConnectError = {
+  kicker: string;
+  heading: string;
+  message: string;
+};
+
 type CustomerChatSessionValue = {
   composerText: string;
   setComposerText: React.Dispatch<React.SetStateAction<string>>;
-  historyError: string;
+  historyError: CustomerConnectError | null;
   retryHistory: () => void;
   recordAttemptedSend: (text: string) => void;
   clearAttemptedSend: () => void;
@@ -402,12 +409,29 @@ function CustomerHistoryLookupCard({
 function classifyCustomerError(
   error: Error | undefined,
   code: string | undefined,
-): { isConnectError: boolean; message: string } {
+  hasEarlierMessages: boolean,
+): {
+  isConnectError: boolean;
+  kicker?: string;
+  heading?: string;
+  message: string;
+} {
   if (code === "agent_connect_failed" || code === "runtime_info_fetch_failed") {
+    if (hasEarlierMessages) {
+      return {
+        isConnectError: true,
+        kicker: "Conversation unavailable",
+        heading: "Could not load earlier messages",
+        message:
+          "We could not restore your earlier chat messages right now. Your saved request details are still here, and you can retry or use Enter details directly.",
+      };
+    }
     return {
       isConnectError: true,
+      kicker: "Quote assistant unavailable",
+      heading: "The quote assistant couldn’t connect right now",
       message:
-        "We could not restore your earlier chat messages right now. Your saved request details are still here, and you can retry or use Enter details directly.",
+        "You can retry connecting or enter your request details directly — either way your request goes straight to our team.",
     };
   }
   const raw = (error?.message ?? "").toLowerCase();
@@ -787,7 +811,13 @@ function CustomerTranscript({
   onSubmitMessage,
   onStop,
 }: CopilotChatViewProps) {
-  const { draft, busy, onPatchDraft, onOpenControl } = useCustomerScene();
+  const {
+    draft,
+    busy,
+    hasEarlierMessages = false,
+    onPatchDraft,
+    onOpenControl,
+  } = useCustomerScene();
   const {
     composerText,
     setComposerText,
@@ -817,7 +847,9 @@ function CustomerTranscript({
       if (!trimmed || isRunning || draft.status === "submitted") return;
       if (historyError) {
         reportSendBlocked(
-          "Your earlier messages could not be loaded. Click Retry or use Enter details directly.",
+          hasEarlierMessages
+            ? "Your earlier messages could not be loaded. Click Retry or use Enter details directly."
+            : "The quote assistant couldn’t connect right now. Click Retry or use Enter details directly.",
         );
         return;
       }
@@ -837,6 +869,7 @@ function CustomerTranscript({
       isRunning,
       draft,
       historyError,
+      hasEarlierMessages,
       onSubmitMessage,
       reportSendBlocked,
       recordAttemptedSend,
@@ -907,14 +940,14 @@ function CustomerTranscript({
         }}
       >
         <div className="log-inner">
-          {historyState === "error" ? (
+          {historyState === "error" && historyError ? (
             <div className="empty-stage history-error-stage" role="alert">
               <span className="empty-kicker error-kicker">
                 <AlertTriangle size={13} />
-                Conversation unavailable
+                {historyError.kicker}
               </span>
-              <h3>Could not load earlier messages</h3>
-              <p>{historyError}</p>
+              <h3>{historyError.heading}</h3>
+              <p>{historyError.message}</p>
               <div className="dialog-actions">
                 <Button size="sm" variant="outline" onClick={retryHistory}>
                   <RefreshCw size={14} />
@@ -930,7 +963,9 @@ function CustomerTranscript({
             </div>
           ) : historyState === "loading" ? (
             <div className="history-loading" role="status">
-              Loading your request conversation…
+              {hasEarlierMessages
+                ? "Loading your request conversation…"
+                : "Starting quote assistant…"}
             </div>
           ) : turns.length === 0 ? (
             <MotionReveal>
@@ -1142,6 +1177,7 @@ function CustomerAgentSurface({
 }) {
   const {
     draft,
+    hasEarlierMessages = false,
     isAuthenticatedCustomer = false,
     onPatchDraft,
     onRefreshDraft,
@@ -1149,7 +1185,9 @@ function CustomerAgentSurface({
   } = useCustomerScene();
   const { agent } = useAgent({ agentId: CUSTOMER_AGENT_ID });
   const [error, setError] = useState("");
-  const [historyError, setHistoryError] = useState("");
+  const [historyError, setHistoryError] = useState<CustomerConnectError | null>(
+    null,
+  );
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
@@ -1600,15 +1638,10 @@ function CustomerAgentSurface({
 
   return (
     <CustomerSessionContext.Provider value={sessionValue}>
-      {error && (
+      {error && !historyError && (
         <div role="alert" className="demo-error">
           <span>{error}</span>
           <div className="demo-error-actions">
-            {historyError && (
-              <button type="button" onClick={retryHistory}>
-                Retry
-              </button>
-            )}
             <button type="button" onClick={() => setError("")}>
               Dismiss
             </button>
@@ -1628,10 +1661,20 @@ function CustomerAgentSurface({
             event && typeof event === "object" && "code" in event
               ? String(event.code ?? "")
               : undefined;
-          const classified = classifyCustomerError(errObj, codeStr);
+          const classified = classifyCustomerError(
+            errObj,
+            codeStr,
+            hasEarlierMessages || agent.messages.length > 0,
+          );
           if (classified.isConnectError) {
-            setHistoryError(classified.message);
-            setError(classified.message);
+            setHistoryError({
+              kicker: classified.kicker || "Quote assistant unavailable",
+              heading:
+                classified.heading ||
+                "The quote assistant couldn’t connect right now",
+              message: classified.message,
+            });
+            setError("");
             return;
           }
           const pending = pendingSendRef.current;
@@ -1650,11 +1693,14 @@ function CustomerAgentSurface({
 }
 
 export default function CustomerCopilot(props: CustomerCopilotProps) {
+  const { onRefreshDraft } = props;
   const [connectAttempt, setConnectAttempt] = useState(0);
   const [composerText, setComposerText] = useState("");
   const retryHistory = useCallback(() => {
-    setConnectAttempt((n) => n + 1);
-  }, []);
+    void onRefreshDraft().finally(() => {
+      setConnectAttempt((n) => n + 1);
+    });
+  }, [onRefreshDraft]);
 
   return (
     <CustomerSceneContext.Provider value={props}>

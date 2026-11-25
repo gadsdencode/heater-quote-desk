@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { getAuthUserFromHeaders } from "@/lib/auth";
+import { getOptionalAuthUserFromHeaders } from "@/lib/auth";
 import { publicFailure, publicGuard } from "@/lib/http";
 import { isVerifiedCustomer } from "@/lib/owner-auth";
 import { requireCustomerSession } from "@/lib/customer-session";
@@ -17,7 +17,7 @@ const uuidSchema = z.string().uuid();
 export async function GET(req: Request) {
   try {
     publicGuard(req);
-    const authUser = await getAuthUserFromHeaders(req.headers);
+    const authUser = await getOptionalAuthUserFromHeaders(req.headers);
     const session = await requireCustomerSession(req, authUser);
     const u = new URL(req.url);
     const requestedDraftId = u.searchParams.get("draftId");

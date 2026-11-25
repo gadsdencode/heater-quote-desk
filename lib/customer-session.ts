@@ -11,7 +11,12 @@ import {
   type StoredCustomerSession,
 } from "./store";
 import { parseCookieHeader } from "./owner-auth";
-import { getAuthUserFromHeaders, getServerAuthUser, normalizeEmail, type AuthUser } from "./auth";
+import {
+  getOptionalAuthUserFromHeaders,
+  getOptionalServerAuthUser,
+  normalizeEmail,
+  type AuthUser,
+} from "./auth";
 import type { CustomerDraft } from "./customer-rfq";
 
 export const CUSTOMER_SESSION_COOKIE = "rfq_session";
@@ -159,7 +164,7 @@ export async function resolveCustomerSession(
   const authUser =
     preloadedAuthUser !== undefined
       ? preloadedAuthUser
-      : await getAuthUserFromHeaders(req.headers);
+      : await getOptionalAuthUserFromHeaders(req.headers);
   const access = await evaluateSessionAccess(session, authUser);
   return access ? access.session : null;
 }
@@ -196,7 +201,7 @@ export async function getOrCreateCustomerSession(
   const authUser =
     preloadedAuthUser !== undefined
       ? preloadedAuthUser
-      : await getAuthUserFromHeaders(req.headers);
+      : await getOptionalAuthUserFromHeaders(req.headers);
   const token = parseCookieHeader(
     req.headers.get("cookie"),
     CUSTOMER_SESSION_COOKIE,
@@ -241,6 +246,6 @@ export async function getCustomerSessionFromServerCookies(
   const authUser =
     preloadedAuthUser !== undefined
       ? preloadedAuthUser
-      : await getServerAuthUser();
+      : await getOptionalServerAuthUser();
   return evaluateSessionAccess(session, authUser);
 }

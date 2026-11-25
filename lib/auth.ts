@@ -6,6 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { headers } from "next/headers";
 import { Pool } from "pg";
 import { betterAuth } from "better-auth";
+import { getSessionCookie } from "better-auth/cookies";
 import { nextCookies } from "better-auth/next-js";
 import { getMigrations } from "better-auth/db/migration";
 import { CompatNodeSqliteDialect } from "./sqlite-dialect";
@@ -307,8 +308,30 @@ export async function getAuthUserFromHeaders(
   }
 }
 
+/**
+ * Fast-path session lookup for guest-capable intake routes (`/`, `/request-quote`, `/api/public/rfq/*`).
+ * Returns `null` immediately when no Better Auth session cookie is present, avoiding unnecessary
+ * auth DB queries and keeping guest quoting operational even if auth secrets are not yet configured.
+ */
+export async function getOptionalAuthUserFromHeaders(
+  hdrs: Headers,
+): Promise<AuthUser | null> {
+  if (!getSessionCookie(hdrs)) {
+    return null;
+  }
+  try {
+    return await getAuthUserFromHeaders(hdrs);
+  } catch {
+    return null;
+  }
+}
+
 export async function getServerAuthUser(): Promise<AuthUser | null> {
   return getAuthUserFromHeaders(await headers());
+}
+
+export async function getOptionalServerAuthUser(): Promise<AuthUser | null> {
+  return getOptionalAuthUserFromHeaders(await headers());
 }
 
 export async function findAuthUserByEmail(

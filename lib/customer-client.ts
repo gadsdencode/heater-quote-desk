@@ -28,6 +28,7 @@ export type CustomerDraftResponse = {
   draft: CustomerSafeDraft;
   aiAvailable: boolean;
   linkedRequestId?: string | null;
+  hasEarlierMessages?: boolean;
 };
 
 export type CustomerExtractResponse = {
