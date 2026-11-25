@@ -73,10 +73,18 @@ function extractLinks(text: string): string[] {
   return [...new Set(matches)];
 }
 
+function hasConfiguredEmailProvider(): boolean {
+  return Boolean(
+    process.env.SMTP_HOST?.trim() ||
+      process.env.SENDGRID_API_KEY?.trim() ||
+      process.env.RESEND_API_KEY?.trim(),
+  );
+}
+
 function localMailboxDir(): string | null {
   const explicit = process.env.EMAIL_TEST_MAILBOX_DIR?.trim();
   if (explicit) return explicit;
-  if (!isHosted() && !process.env.RESEND_API_KEY?.trim() && !process.env.SMTP_HOST?.trim()) {
+  if (!isHosted() && !hasConfiguredEmailProvider()) {
     const baseDir =
       process.env.QUOTE_DATA_DIR?.trim() || join(process.cwd(), ".quote-desk");
     return join(baseDir, "mailbox");
@@ -126,22 +134,47 @@ async function sendViaResend(msg: OutgoingEmail, from: string): Promise<void> {
   }
 }
 
-async function sendViaSmtp(msg: OutgoingEmail, from: string): Promise<void> {
-  const host = process.env.SMTP_HOST?.trim();
-  if (!host) {
-    throw new EmailDeliveryError("SMTP_HOST is not configured.");
-  }
+function resolveSmtpConfig(): {
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  pass: string;
+} | null {
+  const sendgridKey = process.env.SENDGRID_API_KEY?.trim() || "";
+  const explicitHost = process.env.SMTP_HOST?.trim() || "";
+  const host = explicitHost || (sendgridKey ? "smtp.sendgrid.net" : "");
+  if (!host) return null;
+
+  const isSendGrid = host.toLowerCase() === "smtp.sendgrid.net";
   const port = Number(process.env.SMTP_PORT || 587);
   const secure =
     process.env.SMTP_SECURE?.trim().toLowerCase() === "true" || port === 465;
-  const user = process.env.SMTP_USER?.trim() || "";
-  const pass = process.env.SMTP_PASS?.trim() || "";
+  const user =
+    process.env.SMTP_USER?.trim() || (isSendGrid ? "apikey" : "");
+  const pass =
+    process.env.SMTP_PASS?.trim() || (isSendGrid ? sendgridKey : "");
 
-  const transport = nodemailer.createTransport({
+  return {
     host,
     port: Number.isFinite(port) ? port : 587,
     secure,
-    ...(user ? { auth: { user, pass } } : {}),
+    user,
+    pass,
+  };
+}
+
+async function sendViaSmtp(msg: OutgoingEmail, from: string): Promise<void> {
+  const cfg = resolveSmtpConfig();
+  if (!cfg) {
+    throw new EmailDeliveryError("SMTP_HOST or SENDGRID_API_KEY is not configured.");
+  }
+
+  const transport = nodemailer.createTransport({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    ...(cfg.user ? { auth: { user: cfg.user, pass: cfg.pass } } : {}),
     connectionTimeout: 10000,
     greetingTimeout: 10000,
     socketTimeout: 15000,
@@ -156,6 +189,10 @@ async function sendViaSmtp(msg: OutgoingEmail, from: string): Promise<void> {
       html: msg.html,
     });
   } catch (err) {
+    console.error(
+      "SMTP email delivery error:",
+      err instanceof Error ? err.message : "Unexpected error",
+    );
     throw new EmailDeliveryError("SMTP email delivery failed.", err);
   } finally {
     try {
@@ -213,20 +250,20 @@ export async function sendTransactionalEmail(msg: OutgoingEmail): Promise<void> 
       return;
     }
 
+    if (process.env.SMTP_HOST?.trim() || process.env.SENDGRID_API_KEY?.trim()) {
+      await sendViaSmtp(msg, from);
+      if (tracker) tracker.sent = true;
+      return;
+    }
+
     if (process.env.RESEND_API_KEY?.trim()) {
       await sendViaResend(msg, from);
       if (tracker) tracker.sent = true;
       return;
     }
 
-    if (process.env.SMTP_HOST?.trim()) {
-      await sendViaSmtp(msg, from);
-      if (tracker) tracker.sent = true;
-      return;
-    }
-
     throw new EmailDeliveryError(
-      "Transactional email delivery is not configured. Set RESEND_API_KEY or SMTP_HOST.",
+      "Transactional email delivery is not configured. Set SMTP_HOST / SENDGRID_API_KEY or RESEND_API_KEY.",
     );
   } catch (err) {
     const deliveryErr =
