@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
-import { Lock, Waves } from "lucide-react";
+import { Lock } from "lucide-react";
+import { BrandMark } from "./shared/quote-ui";
 import { Button } from "./ui/button";
 
 export function OwnerSignInGate() {
@@ -36,9 +37,7 @@ export function OwnerSignInGate() {
     <div className="app">
       <header className="appbar">
         <div className="brand">
-          <span className="brandmark">
-            <Waves aria-hidden />
-          </span>
+          <BrandMark header />
           <span>
             Quote Desk<small>Heaters &amp; Controls Co.</small>
           </span>

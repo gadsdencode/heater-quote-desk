@@ -1,16 +1,27 @@
 "use client";
 import type React from "react";
-import { BookOpen, ExternalLink, Waves } from "lucide-react";
+import { BookOpen, ExternalLink } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import { BlurFade } from "@/components/ui/blur-fade";
 import { BorderBeam } from "@/components/ui/border-beam";
 import { ShineBorder } from "@/components/ui/shine-border";
 import type { PublicCatalogCandidate } from "@/lib/customer-rfq";
 
-export function BrandMark({ small = false }: { small?: boolean }) {
+export const HCC_LOGO_SRC = "/images/hcc-logo.jpg";
+
+export function BrandMark({
+  small = false,
+  header = false,
+}: {
+  small?: boolean;
+  header?: boolean;
+}) {
   return (
-    <span className={"heat-mark" + (small ? " small" : "")} aria-hidden>
-      <Waves />
+    <span
+      className={header ? "brandmark" : "heat-mark" + (small ? " small" : "")}
+      aria-hidden="true"
+    >
+      <img src={HCC_LOGO_SRC} alt="" />
     </span>
   );
 }

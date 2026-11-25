@@ -6,6 +6,10 @@ export const metadata: Metadata = {
   title: "Quote Desk | Heaters & Controls",
   description:
     "Source-backed product matching and quote preparation for Heaters & Controls Company.",
+  icons: {
+    icon: "/images/hcc-logo.jpg",
+    apple: "/images/hcc-logo.jpg",
+  },
 };
 export default function Layout({ children }: { children: React.ReactNode }) {
   return (

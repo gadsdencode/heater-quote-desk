@@ -28,13 +28,13 @@ import {
   Plus,
   Search,
   Sparkles,
-  Waves,
   ZoomIn,
 } from "lucide-react";
 import { Button } from "./ui/button";
 import { Dialog } from "./dialog";
 import { Intake } from "./intake";
 import { RecordImport } from "./records";
+import { BrandMark } from "./shared/quote-ui";
 import { api, readableDate, type Workspace } from "@/lib/client";
 import { signOutAllApi } from "@/lib/customer-client";
 import {
@@ -556,9 +556,7 @@ export function WorkspaceView({
     <div className="app">
       <header className="appbar">
         <div className="brand">
-          <span className="brandmark">
-            <Waves aria-hidden />
-          </span>
+          <BrandMark header />
           <span>
             Quote Desk<small>Heaters &amp; Controls Co.</small>
           </span>

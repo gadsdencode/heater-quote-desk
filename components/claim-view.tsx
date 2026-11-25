@@ -7,13 +7,13 @@ import {
   CheckCircle2,
   ClipboardList,
   Loader2,
-  Waves,
 } from "lucide-react";
 import {
   attachClaimApi,
   type ClaimAttachResponse,
   type ClientAuthUser,
 } from "@/lib/customer-client";
+import { BrandMark } from "./shared/quote-ui";
 import { Button } from "./ui/button";
 
 export function ClaimView({
@@ -60,9 +60,7 @@ export function ClaimView({
     <div className="app">
       <header className="appbar">
         <Link href="/" className="brand" style={{ textDecoration: "none" }}>
-          <span className="brandmark">
-            <Waves aria-hidden />
-          </span>
+          <BrandMark header />
           <span>
             Heaters &amp; Controls Co.<small>Quote Desk</small>
           </span>
