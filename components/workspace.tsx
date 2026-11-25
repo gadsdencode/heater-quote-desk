@@ -1,8 +1,10 @@
 "use client";
 import { useMemo, useState } from "react";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import {
   Archive,
+  ArrowLeftRight,
   ArrowUpRight,
   BookOpen,
   Check,
@@ -551,10 +553,17 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
             <Plus />
             {tab === "Source library" ? "Import records" : "New quote"}
           </Button>
-          <div className="owner">
-            <i />
-            Owner workspace
-          </div>
+          <Button
+            asChild
+            size="sm"
+            variant="outline"
+            className="view-switch"
+          >
+            <Link href="/request-quote">
+              <ArrowLeftRight size={14} />
+              Customer view
+            </Link>
+          </Button>
         </div>
       </header>
 

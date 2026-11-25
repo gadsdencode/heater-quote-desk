@@ -12,7 +12,7 @@ export const dynamic = "force-dynamic";
 
 export default async function Home() {
   const host = (await headers()).get("host") || "";
-  const access = await checkOwnerPageAccess(host);
+  const access = await checkOwnerPageAccess();
   if (!access.allowed) {
     if (access.reason === "sign_in_required") {
       return <OwnerSignInGate />;
@@ -20,16 +20,8 @@ export default async function Home() {
     return (
       <main className="shell">
         <div className="owner-gate-card card">
-          <h1>
-            {access.reason === "public_only"
-              ? "Customer Quote Portal"
-              : "Owner Workspace Protected"}
-          </h1>
-          <p>
-            {access.reason === "public_only"
-              ? "This deployment serves customer quote requests only."
-              : "Configure OWNER_ACCESS_TOKEN on hosted deployments to enable the owner workspace, or use the customer request page."}
-          </p>
+          <h1>Customer Quote Portal</h1>
+          <p>This deployment serves customer quote requests only.</p>
           <p style={{ marginTop: "12px" }}>
             <Link className="primarylink" href="/request-quote">
               Request a quote

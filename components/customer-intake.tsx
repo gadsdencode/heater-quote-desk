@@ -1,8 +1,10 @@
 "use client";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import {
   AlertTriangle,
+  ArrowLeftRight,
   BookOpen,
   Check,
   CheckCircle2,
@@ -356,9 +358,11 @@ function RequestSummaryRail({
 export function CustomerIntake({
   initialDraft,
   initialAiAvailable,
+  showOwnerSwitch = true,
 }: {
   initialDraft: CustomerSafeDraft | null;
   initialAiAvailable: boolean;
+  showOwnerSwitch?: boolean;
 }) {
   const [draft, setDraft] = useState<CustomerSafeDraft | null>(initialDraft);
   const [aiAvailable, setAiAvailable] = useState<boolean>(initialAiAvailable);
@@ -923,6 +927,19 @@ export function CustomerIntake({
             >
               <Plus size={15} />
               New request
+            </Button>
+          )}
+          {showOwnerSwitch && (
+            <Button
+              asChild
+              size="sm"
+              variant="outline"
+              className="view-switch"
+            >
+              <Link href="/">
+                <ArrowLeftRight size={14} />
+                Owner view
+              </Link>
             </Button>
           )}
         </div>

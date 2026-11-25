@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { modelServer } from "@/lib/model-server";
+import { isPublicIntakeOnly } from "@/lib/owner-auth";
 import { getCustomerSessionFromServerCookies } from "@/lib/customer-session";
 import { toCustomerSafeDraft } from "@/lib/customer-rfq";
 import { CustomerIntake } from "@/components/customer-intake";
@@ -27,6 +28,7 @@ export default async function RequestQuotePage() {
     <CustomerIntake
       initialDraft={initialDraft}
       initialAiAvailable={Boolean(modelServer())}
+      showOwnerSwitch={!isPublicIntakeOnly()}
     />
   );
 }
