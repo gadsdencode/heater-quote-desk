@@ -1,5 +1,6 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import type { Workspace } from "../lib/client";
+import { signInOwnerApi } from "./helpers/auth";
 
 const WATLOW_PROMPT =
   "Can you quote me two more of the Watlow cartridge heaters we bought for our molding press last year? I think they were 240V. The part number’s worn off, but I attached a photo.";
@@ -116,6 +117,7 @@ test.describe("Live Mac mini ICDU customer quote assistant", () => {
       { timeout: 20000 },
     );
 
+    await signInOwnerApi(request);
     const desk: Workspace = await (await request.get("/api/desk")).json();
     const submitted = desk.quotes.find(
       (q) => q.email === "morgan@livetest.example" && q.channel === "Web",

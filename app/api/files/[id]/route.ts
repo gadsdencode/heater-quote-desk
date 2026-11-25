@@ -6,7 +6,7 @@ export async function GET(
   c: { params: Promise<{ id: string }> },
 ) {
   try {
-    ownerGuard(req);
+    await ownerGuard(req);
     const f = await file((await c.params).id);
     return new Response(new Uint8Array(f.bytes), {
       headers: {

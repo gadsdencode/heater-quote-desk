@@ -8,12 +8,17 @@ import {
   type Quote,
 } from "../lib/domain";
 import { fetchThreadReplies } from "../lib/outlook-replies";
+import { signInAsOwner, signInOwnerApi } from "./helpers/auth";
+
+test.beforeEach(async ({ request }) => {
+  await signInOwnerApi(request);
+});
 
 test("Outlook sample to approved PDF draft, with clarification and explicit price review", async ({
   page,
   request,
 }, info) => {
-  await page.goto("/");
+  await signInAsOwner(page);
   await page.getByRole("button", { name: "New quote" }).click();
   await page.getByRole("button", { name: "Outlook inbox" }).click();
   await page.getByRole("button", { name: /Import sample email/ }).click();
@@ -124,7 +129,7 @@ test("server enforces match, cost, approval and stale-update rules", async ({
 });
 
 test("phone intake and source-backed catalog lookup", async ({ page }) => {
-  await page.goto("/");
+  await signInAsOwner(page);
   await page.getByRole("button", { name: "New quote" }).click();
   await page.getByLabel("Customer", { exact: true }).fill("Example Plastics");
   await page.getByLabel("Contact email").fill("buyer@example.com");
@@ -200,7 +205,7 @@ test("a shared 240 V reply stays pending until the 6-inch heater is named", asyn
     expect(denied.status()).toBe(409);
     expect((await denied.json()).error).toContain("ambiguous");
   }
-  await page.goto("/");
+  await signInAsOwner(page);
   const sidebar = page.getByRole("complementary", { name: "Quote context" });
   await expect(sidebar.getByText("Yes, 240 V", { exact: true })).toBeVisible();
   await expect(page.locator(".state-chip")).toHaveText(
@@ -259,7 +264,7 @@ test("a shared 240 V reply stays pending until the 6-inch heater is named", asyn
 
   // Manual source review shows both original orders, disables G4A87-L12, and
   // enables only G6A92-L12.
-  await page.goto("/");
+  await signInAsOwner(page);
   await expect(
     page
       .getByRole("complementary", { name: "Quote context" })
@@ -366,7 +371,7 @@ test("later corrections override earlier replies for both lengths and explicit p
     expect(fresh.confirmed).toBeNull();
 
     // Manual source review keeps both original orders inspectable and enables only G6A92-L12.
-    await page.goto("/");
+    await signInAsOwner(page);
     await page
       .getByRole("complementary", { name: "Quote context" })
       .getByRole("button", { name: "Review", exact: true })
@@ -570,7 +575,7 @@ test("Graph uniqueBody, quoted-text fallbacks, acknowledgments, withdrawals, and
     ).status(),
   ).toBe(409);
 
-  await page.goto("/");
+  await signInAsOwner(page);
   await page
     .getByRole("complementary", { name: "Quote context" })
     .getByRole("button", { name: "Customer request" })
@@ -748,7 +753,7 @@ test("Graph uniqueBody, quoted-text fallbacks, acknowledgments, withdrawals, and
       ).status(),
     ).toBe(409);
   }
-  await page.goto("/");
+  await signInAsOwner(page);
   await page
     .getByRole("complementary", { name: "Quote context" })
     .getByRole("button", { name: "Review", exact: true })
@@ -809,7 +814,7 @@ test("context stays visible across desktop and mobile, and quote switching isola
 
   // Desktop: open Northline first, generate an assistant turn, verify sidebar stays visible on scroll & minimize.
   await page.setViewportSize({ width: 1280, height: 800 });
-  await page.goto("/");
+  await signInAsOwner(page);
   await page.getByRole("button", { name: "Quote queue", exact: true }).click();
   await page
     .getByRole("button", { name: /Molding press heaters/ })

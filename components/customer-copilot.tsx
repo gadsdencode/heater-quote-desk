@@ -8,6 +8,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import Link from "next/link";
 import {
   CopilotChat,
   CopilotChatAssistantMessage,
@@ -65,6 +66,7 @@ export type CustomerIntakeTarget =
 export type CustomerCopilotProps = {
   draft: CustomerSafeDraft;
   busy: boolean;
+  isAuthenticatedCustomer?: boolean;
   onPatchDraft: (patch: CustomerDraftPatch) => Promise<CustomerSafeDraft | null>;
   onRefreshDraft: () => Promise<void>;
   onOpenControl: (target: CustomerIntakeTarget) => void;
@@ -251,6 +253,150 @@ function parsePublicCatalogResult(
   const obj = parseJsonRecord(raw);
   if (!obj || obj.ok !== true || !Array.isArray(obj.candidates)) return null;
   return obj as unknown as PublicCatalogLookupResult;
+}
+
+type ClientCustomerHistoryItem = {
+  recordKind?: string;
+  reference: string;
+  date: string;
+  status: string;
+  title: string;
+  description: string;
+  quantity: number;
+  machine: string;
+  manufacturer: string;
+  requestedPartNumber: string | null;
+  confirmedPartNumber: string | null;
+  partNumberUnknown: boolean;
+  specs: Array<{
+    label: string;
+    value: string;
+    certainty: "confirmed" | "uncertain" | "unknown";
+    note?: string;
+  }>;
+  url: string;
+};
+
+type ClientCustomerHistoryResult = {
+  ok: boolean;
+  totalSavedRequests?: number;
+  results: ClientCustomerHistoryItem[];
+  note?: string;
+};
+
+function parseCustomerHistoryResult(
+  raw: unknown,
+): ClientCustomerHistoryResult | null {
+  const obj = parseJsonRecord(raw);
+  if (!obj || obj.ok !== true || !Array.isArray(obj.results)) return null;
+  return obj as unknown as ClientCustomerHistoryResult;
+}
+
+function CustomerHistoryLookupCard({
+  status,
+  result,
+}: {
+  status: "inProgress" | "executing" | "complete";
+  result?: unknown;
+}) {
+  const parsed = parseCustomerHistoryResult(result);
+
+  if (status !== "complete" && !parsed) {
+    return (
+      <div className="inline-card rfq-history-card" role="status">
+        Checking your saved quote requests…
+      </div>
+    );
+  }
+
+  if (!parsed || parsed.results.length === 0) {
+    return (
+      <div className="inline-card rfq-history-card">
+        <div className="rfq-history-card-head">
+          <ClipboardList size={15} />
+          <b>Your saved quote requests</b>
+        </div>
+        <p className="rfq-muted-line">
+          {parsed?.note || "No matching saved quote requests found on your account."}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="inline-card rfq-history-card"
+      data-customer-history-results="true"
+    >
+      <div className="rfq-history-card-head">
+        <ClipboardList size={15} />
+        <b>Your previous quote requests</b>
+        <span className="rfq-history-sub">
+          Prior requests (not purchase history)
+        </span>
+      </div>
+      <div className="rfq-history-list">
+        {parsed.results.map((item) => (
+          <div
+            key={item.reference}
+            className="rfq-history-item"
+            data-cited-reference={item.reference}
+          >
+            <div className="rfq-history-item-top">
+              <span className="my-request-ref">{item.reference}</span>
+              <span className="chip">{item.status}</span>
+              <span className="my-request-date">{item.date}</span>
+            </div>
+            <div className="rfq-history-item-title">{item.title}</div>
+            <div className="rfq-history-item-meta">
+              <span>
+                Requested qty {item.quantity}
+              </span>
+              {item.machine && <span>· {item.machine}</span>}
+              {item.manufacturer && <span>· {item.manufacturer}</span>}
+              {item.confirmedPartNumber && (
+                <span>· Verified part: {item.confirmedPartNumber}</span>
+              )}
+              {!item.confirmedPartNumber && item.requestedPartNumber && (
+                <span>· Requested part: {item.requestedPartNumber}</span>
+              )}
+            </div>
+            {Array.isArray(item.specs) && item.specs.length > 0 && (
+              <div className="rfq-history-specs">
+                {item.specs.map((s) => (
+                  <span
+                    key={s.label + s.value}
+                    className={"rfq-origin-tag " + s.certainty}
+                  >
+                    {s.label}: {s.value}
+                    {s.certainty === "uncertain"
+                      ? " (uncertain)"
+                      : s.certainty === "unknown"
+                        ? " (unknown)"
+                        : ""}
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="rfq-history-item-links">
+              <Link href={item.url} className="rfq-inline-link">
+                Open source request {item.reference}
+                <ExternalLink
+                  size={12}
+                  style={{ display: "inline", marginLeft: 4 }}
+                />
+              </Link>
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="rfq-history-footnote">
+        Prior requests can suggest details for a new quote. Final part fit and
+        current pricing still require your selection and our team’s current-cost
+        confirmation.
+      </p>
+    </div>
+  );
 }
 
 function classifyCustomerError(
@@ -994,8 +1140,13 @@ function CustomerAgentSurface({
   setComposerText: React.Dispatch<React.SetStateAction<string>>;
   retryHistory: () => void;
 }) {
-  const { draft, onPatchDraft, onRefreshDraft, onOpenControl } =
-    useCustomerScene();
+  const {
+    draft,
+    isAuthenticatedCustomer = false,
+    onPatchDraft,
+    onRefreshDraft,
+    onOpenControl,
+  } = useCustomerScene();
   const { agent } = useAgent({ agentId: CUSTOMER_AGENT_ID });
   const [error, setError] = useState("");
   const [historyError, setHistoryError] = useState("");
@@ -1094,8 +1245,9 @@ function CustomerAgentSurface({
   );
 
   useAgentContext({
-    description:
-      "Customer quote request draft (customer-only view). Always use the latest quantity and fields from currentDraft — the customer may have edited the form directly. Never claim to have found prior orders or pricing. Never submit on behalf of the customer.",
+    description: isAuthenticatedCustomer
+      ? "Customer quote request draft for a verified signed-in customer. Always use the latest quantity and fields from currentDraft — the customer may have edited the form directly. When the customer references a prior request, call lookup_customer_requests to check ONLY their own saved requests, cite the reference and source link, distinguish requested items from completed purchases, and preserve uncertain specs. Never quote prices or submit on behalf of the customer."
+      : "Customer quote request draft (guest session — not signed in). Always use the latest quantity and fields from currentDraft — the customer may have edited the form directly. Never claim to have found prior orders or pricing; record any mention of an earlier order as a clue for our team. Never submit on behalf of the customer.",
     value: customerContext,
   });
 
@@ -1104,7 +1256,7 @@ function CustomerAgentSurface({
       agentId: CUSTOMER_AGENT_ID,
       name: "update_request_draft",
       description:
-        "Save details the customer explicitly supplied into the shared quote request draft so 'Your request' and the form stay in sync. Use certainty='uncertain' for hedged clues like 'I think they were 240V', and certainty='unknown' when the customer says 'I’m not sure'. Omit any field the customer did NOT explicitly state — NEVER invent placeholder contactName, contactEmail, or company values.",
+        "Save details the customer explicitly supplied (or confirmed from their own saved request) into the shared quote request draft so 'Your request' and the form stay in sync. Preserve uncertain clues with certainty='uncertain' (for example 'I think they were 240V' or an uncertain spec carried from a prior saved request), and certainty='unknown' when the customer says 'I’m not sure'. Omit any field not stated — NEVER invent placeholder contactName, contactEmail, or company values.",
       parameters: updateDraftParamsSchema,
       handler: async (args: UpdateDraftArgs) => {
         const patch: CustomerDraftPatch = {};
@@ -1378,6 +1530,24 @@ function CustomerAgentSurface({
       parameters: publicCatalogLookupParamsSchema,
       render: ({ status, result }) => (
         <PublicCatalogCard status={status} result={result} />
+      ),
+    },
+    [],
+  );
+
+  useRenderTool(
+    {
+      agentId: CUSTOMER_AGENT_ID,
+      name: "lookup_customer_requests",
+      parameters: z.object({
+        query: z.string().trim().max(240).optional(),
+        machine: z.string().trim().max(120).optional(),
+        manufacturer: z.string().trim().max(80).optional(),
+        reference: z.string().trim().max(40).optional(),
+        limit: z.number().int().min(1).max(10).optional(),
+      }),
+      render: ({ status, result }) => (
+        <CustomerHistoryLookupCard status={status} result={result} />
       ),
     },
     [],

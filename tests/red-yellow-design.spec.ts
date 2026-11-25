@@ -3,6 +3,11 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { Workspace } from "../lib/client";
 import { quoteNo, type Quote } from "../lib/domain";
+import { signInAsOwner, signInOwnerApi } from "./helpers/auth";
+
+test.beforeEach(async ({ request }) => {
+  await signInOwnerApi(request);
+});
 
 const FIXTURE_URL = "http://127.0.0.1:3188";
 const SCREENSHOT_DIR = join(process.cwd(), "test-results", "palette-screenshots");
@@ -38,7 +43,7 @@ async function openQuoteFromQueue(
   matchPattern: string | RegExp,
   expectedTitle?: string,
 ) {
-  await page.goto("/");
+  await signInAsOwner(page);
   await page.getByRole("button", { name: "Quote queue", exact: true }).click();
   await page
     .getByRole("button", {

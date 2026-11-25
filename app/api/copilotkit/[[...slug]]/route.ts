@@ -155,7 +155,7 @@ let handle: ReturnType<typeof createHandler> | undefined;
 
 async function dispatch(req: Request) {
   try {
-    ownerGuard(req);
+    await ownerGuard(req);
     if (req.method === "POST") {
       const pathname = new URL(req.url).pathname;
       if (pathname.endsWith("/connect") || pathname.endsWith("/run")) {

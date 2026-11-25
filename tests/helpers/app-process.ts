@@ -3,11 +3,13 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { provisionTestOwner } from "./auth";
 
 export type ManagedProcess = {
   proc: ChildProcess;
   url: string;
   logs: string[];
+  mailboxDir: string;
   stop: () => Promise<void>;
 };
 
@@ -76,6 +78,7 @@ export async function startFixtureServer(port: number): Promise<ManagedProcess> 
     proc,
     url,
     logs,
+    mailboxDir: "",
     stop: () => killProcessTree(proc),
   };
 }
@@ -110,12 +113,25 @@ export async function startAppProcess(options: {
   useLiveLlm?: boolean;
   extraEnv?: Record<string, string>;
   healthPath?: string;
+  mailboxDir?: string;
+  provisionOwner?: boolean | { email?: string; password?: string; name?: string };
 }): Promise<ManagedProcess> {
   const logs: string[] = [];
   const url = `http://localhost:${options.port}`;
+  const mailboxDir =
+    options.mailboxDir ||
+    (options.storage?.kind === "sqlite"
+      ? join(options.storage.dataDir, "mailbox")
+      : join(tmpdir(), "quote-desk-mailbox-" + randomUUID()));
+
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     APP_ORIGIN: url,
+    BETTER_AUTH_URL: url,
+    BETTER_AUTH_SECRET:
+      options.extraEnv?.BETTER_AUTH_SECRET ||
+      "playwright-test-better-auth-secret-0123456789abcdef",
+    EMAIL_TEST_MAILBOX_DIR: mailboxDir,
     MS_CLIENT_ID: "",
     MS_CLIENT_SECRET: "",
     STANDARD_MARKUP_PERCENT: "25",
@@ -147,6 +163,17 @@ export async function startAppProcess(options: {
     }
   }
 
+  if (options.provisionOwner !== false && options.storage) {
+    const ownerOpts =
+      typeof options.provisionOwner === "object" ? options.provisionOwner : {};
+    provisionTestOwner({
+      ...(options.storage.kind === "neon"
+        ? { databaseUrl: options.storage.databaseUrl }
+        : { dataDir: options.storage.dataDir }),
+      ...ownerOpts,
+    });
+  }
+
   const proc = spawn(
     process.execPath,
     ["scripts/run.mjs", "next", "start", "--port", String(options.port)],
@@ -171,6 +198,7 @@ export async function startAppProcess(options: {
     proc,
     url,
     logs,
+    mailboxDir,
     stop: () => killProcessTree(proc),
   };
 }

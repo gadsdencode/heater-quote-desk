@@ -2,7 +2,24 @@ import { defineConfig } from "@playwright/test";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
+
 const port = 3187;
+const dataDir =
+  process.env.QUOTE_TEST_DEFAULT_DATA_DIR ||
+  join(tmpdir(), "quote-desk-test-" + randomUUID());
+const mailboxDir =
+  process.env.EMAIL_TEST_MAILBOX_DIR || join(dataDir, "mailbox");
+const ownerEmail =
+  process.env.TEST_OWNER_EMAIL || "owner@heaters-test.example";
+const ownerPassword =
+  process.env.TEST_OWNER_PASSWORD || "OwnerTestPass123!";
+
+// Share paths with test worker processes in the same run
+process.env.QUOTE_TEST_DEFAULT_DATA_DIR = dataDir;
+process.env.EMAIL_TEST_MAILBOX_DIR = mailboxDir;
+process.env.TEST_OWNER_EMAIL = ownerEmail;
+process.env.TEST_OWNER_PASSWORD = ownerPassword;
+
 export default defineConfig({
   testDir: "./tests",
   workers: 1,
@@ -25,12 +42,17 @@ export default defineConfig({
           },
         ]),
     {
-      command: "npm run start -- --port " + port,
+      command:
+        `node scripts/provision-owner.mjs --email "${ownerEmail}" --name "Test Owner" --password "${ownerPassword}" && npm run start -- --port ${port}`,
       url: "http://localhost:" + port,
       timeout: 120000,
       env: {
-        QUOTE_DATA_DIR: join(tmpdir(), "quote-desk-test-" + randomUUID()),
+        QUOTE_DATA_DIR: dataDir,
+        QUOTE_SKIP_DOTENV: "1",
+        EMAIL_TEST_MAILBOX_DIR: mailboxDir,
         APP_ORIGIN: "http://localhost:" + port,
+        BETTER_AUTH_URL: "http://localhost:" + port,
+        BETTER_AUTH_SECRET: "playwright-default-better-auth-secret-0123456789abcdef",
         MS_CLIENT_ID: "",
         MS_CLIENT_SECRET: "",
         STANDARD_MARKUP_PERCENT: "25",

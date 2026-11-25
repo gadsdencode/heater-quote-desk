@@ -1,6 +1,11 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import type { Workspace } from "../lib/client";
 import type { Quote } from "../lib/domain";
+import { signInAsOwner, signInOwnerApi } from "./helpers/auth";
+
+test.beforeEach(async ({ request }) => {
+  await signInOwnerApi(request);
+});
 
 const INTERNAL_LEAK_PATTERN =
   /\b(?:compare_parts|review_part|open_review|search_quote_sources|matchId|eligibleMatchIds|quoteId|history-NLM-|catalog-G\d|panel\s*[:=]\s*["']?(?:clarification|pricing|sources)["']?)\b/i;
@@ -56,7 +61,7 @@ test("CopilotKit renders source cards for the Watlow request", async ({
 }) => {
   test.setTimeout(150000);
   await request.post("/api/desk", { data: { action: "sample" } });
-  await page.goto("/");
+  await signInAsOwner(page);
   const chat = page.getByRole("region", { name: "Quote conversation" });
   // An empty thread must not stage a fake assistant turn before the owner asks.
   await expect(chat.locator('[data-role="assistant-turn"]')).toHaveCount(0);
@@ -92,7 +97,7 @@ test("Watlow copilot walkthrough: visible controls, no leaked internals, compari
     await request.post("/api/desk", { data: { action: "sample" } })
   ).json();
 
-  await page.goto("/");
+  await signInAsOwner(page);
   const chat = page.getByRole("region", { name: "Quote conversation" });
   const sidebar = page.getByRole("complementary", { name: "Quote context" });
 

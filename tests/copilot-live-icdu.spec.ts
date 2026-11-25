@@ -1,6 +1,7 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import type { Workspace } from "../lib/client";
 import type { Quote } from "../lib/domain";
+import { signInAsOwner, signInOwnerApi } from "./helpers/auth";
 
 const INTERNAL_LEAK_PATTERN =
   /\b(?:compare_parts|review_part|open_review|search_quote_sources|matchId|eligibleMatchIds|quoteId|history-NLM-|catalog-G\d|panel\s*[:=]\s*["']?(?:clarification|pricing|sources)["']?)\b/i;
@@ -66,11 +67,12 @@ test.describe("Live Mac mini ICDU copilot phrasing & tool routing", () => {
     test.setTimeout(300000);
 
     // Create the fictional Northline Molding sample quote carrying the original customer request.
+    await signInOwnerApi(request);
     const sampleQuote: Quote = await (
       await request.post("/api/desk", { data: { action: "sample" } })
     ).json();
 
-    await page.goto("/");
+    await signInAsOwner(page);
     const chat = page.getByRole("region", { name: "Quote conversation" });
     const sidebar = page.getByRole("complementary", { name: "Quote context" });
 

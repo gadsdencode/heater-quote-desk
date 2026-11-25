@@ -7,6 +7,11 @@ import {
   startAppProcess,
   startFixtureServer,
 } from "./helpers/app-process";
+import {
+  getOwnerCookieHeader,
+  signInAsOwner,
+  signInOwnerApi,
+} from "./helpers/auth";
 
 const FIXTURE_URL = "http://127.0.0.1:3188";
 const SCREENSHOT_DIR = join(
@@ -288,6 +293,7 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
       );
 
       // Verify owner's Quote queue has EXACTLY ONE Web quote for this submission.
+      await signInOwnerApi(request);
       const desk: Workspace = await (await request.get("/api/desk")).json();
       const matchingQuotes = desk.quotes.filter(
         (q) => q.email === "jordan@northline-plastics.example" && q.channel === "Web",
@@ -310,8 +316,11 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
 
       // Owner opens Quote queue, inspects photo, and confirms G6A92-L12 directly
       // WITHOUT any second clarification or fabricated reply!
-      const ownerPage = await ctx.newPage();
-      await ownerPage.goto("/");
+      const ownerCtx = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+      });
+      const ownerPage = await ownerCtx.newPage();
+      await signInAsOwner(ownerPage);
       await ownerPage
         .getByRole("button", { name: "Quote queue", exact: true })
         .click();
@@ -416,6 +425,7 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
       await expect(
         ownerPage.getByRole("dialog", { name: "Prepared email" }),
       ).toContainText("$466.50");
+      await ownerCtx.close();
     } finally {
       await ctx.close();
     }
@@ -495,6 +505,7 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
         { timeout: 20000 },
       );
 
+      await signInOwnerApi(request);
       const desk: Workspace = await (await request.get("/api/desk")).json();
       const created = desk.quotes.find(
         (q) => q.email === "alex@midwestmold.example",
@@ -820,30 +831,30 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
       }
 
       // --- Phase C: Owner authentication & Public-Only deployment isolation ---
-      const tokenProc = await startAppProcess({
+      const authProc = await startAppProcess({
         port: 3293,
         storage,
         fixtureUrl: fixture.url,
         healthPath: "/request-quote",
-        extraEnv: {
-          OWNER_ACCESS_TOKEN: "test-owner-secret-99",
-        },
       });
       try {
-        expect((await fetch(`${tokenProc.url}/api/desk`)).status).toBe(401);
+        // Missing credentials must be rejected (no open fallback)
+        expect((await fetch(`${authProc.url}/api/desk`)).status).toBe(401);
         expect(
-          (await fetch(`${tokenProc.url}/api/copilotkit/info`)).status,
+          (await fetch(`${authProc.url}/api/copilotkit/info`)).status,
         ).toBe(401);
-        expect((await fetch(`${tokenProc.url}/api/public/rfq/draft`)).status).toBe(
+        expect((await fetch(`${authProc.url}/api/public/rfq/draft`)).status).toBe(
           200,
         );
 
-        const authedDesk = await fetch(`${tokenProc.url}/api/desk`, {
-          headers: { Authorization: "Bearer test-owner-secret-99" },
+        // Verified owner session succeeds
+        const ownerCookie = await getOwnerCookieHeader(authProc.url);
+        const authedDesk = await fetch(`${authProc.url}/api/desk`, {
+          headers: { cookie: ownerCookie },
         });
         expect(authedDesk.status).toBe(200);
       } finally {
-        await tokenProc.stop();
+        await authProc.stop();
       }
 
       const publicOnlyProc = await startAppProcess({

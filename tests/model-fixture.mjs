@@ -487,6 +487,9 @@ const server = createServer(async (req, res) => {
   recordedRequests.push({
     timestamp: new Date().toISOString(),
     stream: Boolean(request.stream),
+    tools: Array.isArray(request.tools)
+      ? request.tools.map((t) => t.function?.name).filter(Boolean)
+      : [],
     messages: request.messages,
   });
 
@@ -584,6 +587,9 @@ const server = createServer(async (req, res) => {
   const hasPublicCatalogTool = request.tools?.some(
     (t) => t.function?.name === "lookup_public_catalog",
   );
+  const hasCustomerHistoryTool = request.tools?.some(
+    (t) => t.function?.name === "lookup_customer_requests",
+  );
 
   if (hasCustomerUpdateTool && hasPublicCatalogTool) {
     const customerCtxPrecheck = extractCustomerContext(request.messages);
@@ -595,8 +601,8 @@ const server = createServer(async (req, res) => {
     );
     // Enforce zero owner-only field leakage into customer model input.
     const ownerLeakPattern = customerUploadedSamplePdf
-      ? /\b(?:confirmedCostCents|markupPercent|quotedUnitCents|history-NLM-|lastCents|search_quote_sources|review_part|compare_parts)\b/
-      : /\b(?:confirmedCostCents|markupPercent|quotedUnitCents|history-NLM-|NLM-1041|NLM-1086|lastCents|search_quote_sources|review_part|compare_parts)\b/;
+      ? /\b(?:confirmedCostCents|markupPercent|quotedUnitCents|costCents|priceCents|history-NLM-|lastCents|search_quote_sources|review_part|compare_parts)\b/
+      : /\b(?:confirmedCostCents|markupPercent|quotedUnitCents|costCents|priceCents|history-NLM-|NLM-1041|NLM-1086|lastCents|search_quote_sources|review_part|compare_parts)\b/;
     if (ownerLeakPattern.test(context)) {
       return void res
         .writeHead(422)
@@ -641,16 +647,51 @@ const server = createServer(async (req, res) => {
     }
 
     const calledTools = [];
+    const toolResultByName = {};
+    const toolCallIdToName = {};
     for (const msg of turnMessages) {
       if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
         for (const tc of msg.tool_calls) {
-          if (tc.function?.name) calledTools.push(tc.function.name);
+          if (tc.function?.name) {
+            calledTools.push(tc.function.name);
+            toolCallIdToName[tc.id] = tc.function.name;
+          }
         }
+      }
+      if (msg.role === "tool" && msg.tool_call_id && toolCallIdToName[msg.tool_call_id]) {
+        toolResultByName[toolCallIdToName[msg.tool_call_id]] = messageText(msg.content);
       }
     }
 
+    const isPastRequestPrompt =
+      hasCustomerHistoryTool &&
+      /\b(?:from\s+my\b.*\brequest|my\s+(?:molding\s+press|previous|earlier|last|saved)\s+request|saved\s+requests?|quote\s+me\s+.*from\s+my|like\s+my\s+previous|Q-\d{4})\b/i.test(
+        lastUserText,
+      );
+
     if (toolMessagesInTurn.length === 0) {
-      if (/\breview\b.*\brequest\b|\btake me to review\b|\bopen review\b/i.test(lastUserText)) {
+      if (isPastRequestPrompt) {
+        emitCustomer({
+          role: "assistant",
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_hist_" + id,
+              type: "function",
+              function: {
+                name: "lookup_customer_requests",
+                arguments: JSON.stringify({
+                  query: lastUserText,
+                  ...(/\bmolding\s+press\b/i.test(lastUserText)
+                    ? { machine: "Molding press" }
+                    : {}),
+                }),
+              },
+            },
+          ],
+        });
+        emitCustomer({}, "tool_calls");
+      } else if (/\breview\b.*\brequest\b|\btake me to review\b|\bopen review\b/i.test(lastUserText)) {
         emitCustomer({
           role: "assistant",
           tool_calls: [
@@ -726,6 +767,70 @@ const server = createServer(async (req, res) => {
         }
       }
     } else if (
+      calledTools.includes("lookup_customer_requests") &&
+      !calledTools.includes("update_request_draft")
+    ) {
+      let parsedHist = null;
+      try {
+        parsedHist = JSON.parse(toolResultByName.lookup_customer_requests || "{}");
+      } catch {}
+      const firstHit = Array.isArray(parsedHist?.results)
+        ? parsedHist.results[0]
+        : null;
+      if (firstHit) {
+        const qtyFromPrompt = parseCustomerQuantity(lastUserText) ?? firstHit.quantity ?? 2;
+        const voltSpec = Array.isArray(firstHit.specs)
+          ? firstHit.specs.find((s) => s.label === "Voltage")
+          : null;
+        const draftArgs = {
+          quantity: qtyFromPrompt,
+          ...(firstHit.manufacturer ? { manufacturer: firstHit.manufacturer } : {}),
+          ...(firstHit.machine ? { machine: firstHit.machine } : {}),
+          earlierOrderRef: `Based on previous quote request ${firstHit.reference}`,
+          ...(voltSpec
+            ? {
+                voltage: {
+                  value: voltSpec.value,
+                  certainty:
+                    voltSpec.certainty === "uncertain"
+                      ? "uncertain"
+                      : voltSpec.certainty === "unknown"
+                        ? "unknown"
+                        : "confirmed",
+                },
+              }
+            : {}),
+          ...(firstHit.confirmedPartNumber || firstHit.requestedPartNumber
+            ? {
+                suggestedCatalogPart:
+                  firstHit.confirmedPartNumber || firstHit.requestedPartNumber,
+              }
+            : {}),
+        };
+        emitCustomer({
+          role: "assistant",
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_upd_hist_" + id,
+              type: "function",
+              function: {
+                name: "update_request_draft",
+                arguments: JSON.stringify(draftArgs),
+              },
+            },
+          ],
+        });
+        emitCustomer({}, "tool_calls");
+      } else {
+        emitCustomer({
+          role: "assistant",
+          content:
+            "I checked your saved quote requests and did not find a matching prior request on this account. Tell me the heater details or attach a photo, and I’ll help prepare your new request.",
+        });
+        emitCustomer({}, "stop");
+      }
+    } else if (
       toolMessagesInTurn.length === 1 &&
       calledTools.includes("update_request_draft") &&
       !calledTools.includes("lookup_public_catalog") &&
@@ -754,7 +859,34 @@ const server = createServer(async (req, res) => {
       emitCustomer({}, "tool_calls");
     } else {
       let reply = `I updated Your request (quantity ${liveQty}). When you’re ready, add your contact details in Enter details directly and open Review & submit.`;
-      if (calledTools.includes("lookup_public_catalog")) {
+      if (calledTools.includes("lookup_customer_requests")) {
+        let parsedHist = null;
+        try {
+          parsedHist = JSON.parse(toolResultByName.lookup_customer_requests || "{}");
+        } catch {}
+        const firstHit = Array.isArray(parsedHist?.results)
+          ? parsedHist.results[0]
+          : null;
+        if (firstHit) {
+          const voltSpec = Array.isArray(firstHit.specs)
+            ? firstHit.specs.find((s) => s.label === "Voltage")
+            : null;
+          const voltPhrase = voltSpec
+            ? voltSpec.certainty === "uncertain"
+              ? ` with ${voltSpec.value} kept as an uncertain clue`
+              : ` (${voltSpec.value})`
+            : "";
+          const partPhrase = firstHit.confirmedPartNumber
+            ? ` (verified part ${firstHit.confirmedPartNumber} on that request)`
+            : firstHit.requestedPartNumber
+              ? ` (requested part ${firstHit.requestedPartNumber})`
+              : "";
+          reply = `I found your earlier quote request ${firstHit.reference} ([Open source request ${firstHit.reference}](${firstHit.url})) from ${firstHit.date}, where you previously requested ${firstHit.title}${partPhrase}${voltPhrase}. I prepared your new draft for quantity ${liveQty} referencing ${firstHit.reference}. Note that this reflects what you previously requested (not a confirmed purchase), and final part fit and current pricing still require your selection and our team’s current-cost confirmation. Open Review & submit when you’re ready.`;
+        } else {
+          reply =
+            "I checked your saved quote requests and did not find a matching prior request on this account.";
+        }
+      } else if (calledTools.includes("lookup_public_catalog")) {
         reply =
           "I added those details to Your request, including quantity 2, molding press, and 240 V marked as an uncertain clue. I cannot look up prior orders here, so our team will check your order from last year after you submit. Here are two public Watlow catalog candidates for reference — our team will verify exact fit before quoting. Was it the 4-inch or the 6-inch heater? If you’re not sure, you can choose I’m not sure and still submit.";
       } else if (calledTools.includes("open_intake_control")) {
