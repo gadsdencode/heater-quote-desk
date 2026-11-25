@@ -7,10 +7,14 @@ import type { BaseEvent, Message } from "@ag-ui/client";
 import { neon, type NeonQueryFunction } from "@neondatabase/serverless";
 import catalog from "@/data/watlow.json";
 import {
+  canonicalCustomerForRecord,
   catalogSpecs,
+  hydrateLegacyQuote,
   quoteNo,
+  resolveQuoteAccount,
   sampleAttachment,
   sampleText,
+  type LegacyLinkedDraftSnapshot,
   type Quote,
   type RecordItem,
   type Attachment,
@@ -84,9 +88,15 @@ type NewQuote = Pick<
   Quote,
   | "title"
   | "customer"
+  | "accountId"
+  | "company"
+  | "contactName"
+  | "draftId"
   | "email"
   | "notes"
   | "evidence"
+  | "measurements"
+  | "partEvidence"
   | "quantity"
   | "channel"
   | "files"
@@ -154,9 +164,13 @@ function buildQuote(v: NewQuote, id: string, seq: number): Quote {
 
 function approvedRecordFor(q: Quote): RecordItem | null {
   if (!q.approved || !q.confirmed) return null;
+  const acct = canonicalCustomerForRecord(q);
   return {
     id: "approved-" + q.id,
-    customer: q.customer,
+    customer: acct.customer,
+    ...(acct.company ? { company: acct.company } : {}),
+    ...(acct.contactName ? { contactName: acct.contactName } : {}),
+    ...(acct.accountId ? { accountId: acct.accountId } : {}),
     manufacturer: q.confirmed.manufacturer,
     part: q.confirmed.part,
     description: q.confirmed.description,
@@ -414,21 +428,112 @@ async function sqliteDb(): Promise<DatabaseSync> {
 
 // ---------- Public async store API ----------
 
+function needsLegacyQuoteHydration(q: Quote): boolean {
+  return (
+    q.channel === "Web" &&
+    (q.company === undefined ||
+      q.measurements === undefined ||
+      q.partEvidence === undefined)
+  );
+}
+
+function parseDraftSnapshot(raw: unknown): LegacyLinkedDraftSnapshot | null {
+  try {
+    const parsed = JSON.parse(String(raw)) as LegacyLinkedDraftSnapshot;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function needsLegacyRecordHydration(r: RecordItem): boolean {
+  return (
+    r.id.startsWith("approved-") &&
+    r.company === undefined &&
+    /\([^)]+\)$/.test(r.customer)
+  );
+}
+
+function hydrateApprovedRecord(
+  r: RecordItem,
+  linkedDraft: LegacyLinkedDraftSnapshot | null,
+  linkedQuote: Quote | null,
+): RecordItem {
+  if (linkedDraft?.company?.trim()) {
+    const company = linkedDraft.company.trim();
+    const contactName = linkedDraft.contactName?.trim();
+    return {
+      ...r,
+      company,
+      ...(contactName ? { contactName } : {}),
+    };
+  }
+  if (linkedQuote) {
+    const hydrated = hydrateLegacyQuote(linkedQuote, linkedDraft);
+    const acct = resolveQuoteAccount(hydrated);
+    if (acct.company) {
+      return {
+        ...r,
+        company: acct.company,
+        ...(acct.contactName ? { contactName: acct.contactName } : {}),
+        ...(acct.accountId ? { accountId: acct.accountId } : {}),
+      };
+    }
+  }
+  return r;
+}
+
 export async function quotes(): Promise<Quote[]> {
   if (usePostgres()) {
     try {
       const sql = await pgReady();
       const rows = await sql`SELECT body FROM quotes ORDER BY seq DESC`;
-      return rows.map((r) => JSON.parse(String(r.body)));
+      const list = rows.map((r) => JSON.parse(String(r.body)) as Quote);
+      if (!list.some(needsLegacyQuoteHydration)) return list;
+      const draftRows = await sql`
+        SELECT submitted_quote_id, body
+        FROM customer_drafts
+        WHERE submitted_quote_id IS NOT NULL
+      `;
+      const draftsByQuoteId = new Map<string, LegacyLinkedDraftSnapshot>();
+      for (const row of draftRows) {
+        const snap = parseDraftSnapshot(row.body);
+        if (snap && row.submitted_quote_id) {
+          draftsByQuoteId.set(String(row.submitted_quote_id), snap);
+        }
+      }
+      return list.map((q) =>
+        needsLegacyQuoteHydration(q)
+          ? hydrateLegacyQuote(q, draftsByQuoteId.get(q.id) ?? null)
+          : q,
+      );
     } catch (e) {
       throw asStorageProblem(e);
     }
   }
   const d = await sqliteDb();
-  return d
+  const list = d
     .prepare("SELECT body FROM quotes ORDER BY seq DESC")
     .all()
-    .map((r) => JSON.parse(String(r.body)));
+    .map((r) => JSON.parse(String(r.body)) as Quote);
+  if (!list.some(needsLegacyQuoteHydration)) return list;
+  const draftRows = d
+    .prepare(
+      "SELECT submitted_quote_id, body FROM customer_drafts WHERE submitted_quote_id IS NOT NULL",
+    )
+    .all();
+  const draftsByQuoteId = new Map<string, LegacyLinkedDraftSnapshot>();
+  for (const row of draftRows) {
+    const snap = parseDraftSnapshot(row.body);
+    if (snap && row.submitted_quote_id) {
+      draftsByQuoteId.set(String(row.submitted_quote_id), snap);
+    }
+  }
+  return list.map((q) =>
+    needsLegacyQuoteHydration(q)
+      ? hydrateLegacyQuote(q, draftsByQuoteId.get(q.id) ?? null)
+      : q,
+  );
 }
 
 export async function records(): Promise<RecordItem[]> {
@@ -436,16 +541,71 @@ export async function records(): Promise<RecordItem[]> {
     try {
       const sql = await pgReady();
       const rows = await sql`SELECT body FROM records ORDER BY seq DESC`;
-      return rows.map((r) => JSON.parse(String(r.body)));
+      const list = rows.map((r) => JSON.parse(String(r.body)) as RecordItem);
+      if (!list.some(needsLegacyRecordHydration)) return list;
+      const [draftRows, quoteRows] = await Promise.all([
+        sql`SELECT submitted_quote_id, body FROM customer_drafts WHERE submitted_quote_id IS NOT NULL`,
+        sql`SELECT id, body FROM quotes`,
+      ]);
+      const draftsByQuoteId = new Map<string, LegacyLinkedDraftSnapshot>();
+      for (const row of draftRows) {
+        const snap = parseDraftSnapshot(row.body);
+        if (snap && row.submitted_quote_id) {
+          draftsByQuoteId.set(String(row.submitted_quote_id), snap);
+        }
+      }
+      const quotesById = new Map<string, Quote>();
+      for (const row of quoteRows) {
+        try {
+          quotesById.set(String(row.id), JSON.parse(String(row.body)) as Quote);
+        } catch {}
+      }
+      return list.map((r) => {
+        if (!needsLegacyRecordHydration(r)) return r;
+        const quoteId = r.id.slice("approved-".length);
+        return hydrateApprovedRecord(
+          r,
+          draftsByQuoteId.get(quoteId) ?? null,
+          quotesById.get(quoteId) ?? null,
+        );
+      });
     } catch (e) {
       throw asStorageProblem(e);
     }
   }
   const d = await sqliteDb();
-  return d
+  const list = d
     .prepare("SELECT body FROM records ORDER BY rowid DESC")
     .all()
-    .map((r) => JSON.parse(String(r.body)));
+    .map((r) => JSON.parse(String(r.body)) as RecordItem);
+  if (!list.some(needsLegacyRecordHydration)) return list;
+  const draftRows = d
+    .prepare(
+      "SELECT submitted_quote_id, body FROM customer_drafts WHERE submitted_quote_id IS NOT NULL",
+    )
+    .all();
+  const draftsByQuoteId = new Map<string, LegacyLinkedDraftSnapshot>();
+  for (const row of draftRows) {
+    const snap = parseDraftSnapshot(row.body);
+    if (snap && row.submitted_quote_id) {
+      draftsByQuoteId.set(String(row.submitted_quote_id), snap);
+    }
+  }
+  return list.map((r) => {
+    if (!needsLegacyRecordHydration(r)) return r;
+    const quoteId = r.id.slice("approved-".length);
+    const quoteRow = d
+      .prepare("SELECT body FROM quotes WHERE id = ? LIMIT 1")
+      .get(quoteId);
+    const linkedQuote = quoteRow
+      ? (JSON.parse(String(quoteRow.body)) as Quote)
+      : null;
+    return hydrateApprovedRecord(
+      r,
+      draftsByQuoteId.get(quoteId) ?? null,
+      linkedQuote,
+    );
+  });
 }
 
 export async function addRecord(r: RecordItem): Promise<RecordItem> {
@@ -476,7 +636,17 @@ export async function getQuote(id: string): Promise<Quote> {
       const sql = await pgReady();
       const rows = await sql`SELECT body FROM quotes WHERE id = ${id}`;
       if (!rows.length) throw new Problem("Quote not found.", 404);
-      return JSON.parse(String(rows[0].body));
+      const q = JSON.parse(String(rows[0].body)) as Quote;
+      if (!needsLegacyQuoteHydration(q)) return q;
+      const draftRows = await sql`
+        SELECT body FROM customer_drafts
+        WHERE submitted_quote_id = ${id}
+        LIMIT 1
+      `;
+      const linkedDraft = draftRows.length
+        ? parseDraftSnapshot(draftRows[0].body)
+        : null;
+      return hydrateLegacyQuote(q, linkedDraft);
     } catch (e) {
       throw asStorageProblem(e);
     }
@@ -484,7 +654,15 @@ export async function getQuote(id: string): Promise<Quote> {
   const d = await sqliteDb();
   const r = d.prepare("SELECT body FROM quotes WHERE id=?").get(id);
   if (!r) throw new Problem("Quote not found.", 404);
-  return JSON.parse(String(r.body));
+  const q = JSON.parse(String(r.body)) as Quote;
+  if (!needsLegacyQuoteHydration(q)) return q;
+  const draftRow = d
+    .prepare(
+      "SELECT body FROM customer_drafts WHERE submitted_quote_id = ? LIMIT 1",
+    )
+    .get(id);
+  const linkedDraft = draftRow ? parseDraftSnapshot(draftRow.body) : null;
+  return hydrateLegacyQuote(q, linkedDraft);
 }
 
 export async function quoteExists(id: string): Promise<boolean> {

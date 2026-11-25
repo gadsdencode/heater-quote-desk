@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import {
+  AlertTriangle,
   Archive,
   ArrowLeftRight,
   ArrowUpRight,
@@ -39,9 +40,12 @@ import {
   confirmationDecision,
   matchesFor,
   money,
+  quoteMeasurementLines,
   quoteNo,
+  resolveQuoteAccount,
   stateName,
   type Attachment,
+  type ConfirmationDecision,
   type Draft,
   type Match,
   type Quote,
@@ -72,6 +76,7 @@ type Panel =
 type DossierProps = {
   q: Quote;
   matches: Match[];
+  decision: ConfirmationDecision;
   photo: Attachment | null;
   otherFiles: Attachment[];
   phase: number;
@@ -95,6 +100,7 @@ function ChannelIcon({
 function Dossier({
   q,
   matches,
+  decision,
   photo,
   otherFiles,
   phase,
@@ -115,6 +121,7 @@ function Dossier({
           ? "Catalog matches"
           : "Source records";
   const latestReply = q.replies.at(-1);
+  const measurementLines = quoteMeasurementLines(q);
 
   return (
     <>
@@ -196,7 +203,22 @@ function Dossier({
               <dd>{money(q.priceCents * q.quantity)}</dd>
             </div>
           )}
+          {measurementLines.map((m) => (
+            <div key={m.label}>
+              <dt>{m.label}</dt>
+              <dd>{m.formatted}</dd>
+            </div>
+          ))}
         </dl>
+
+        {!q.confirmed && decision.conflict && (
+          <div className="dossier-conflict" role="alert">
+            <AlertTriangle size={14} />
+            <span>
+              Conflicting evidence: customer choice vs. unconfirmed OCR reading.
+            </span>
+          </div>
+        )}
 
         {q.confirmed && (
           <div className="dossier-line">
@@ -346,7 +368,8 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
     [cost, setCost] = useState(""),
     [markup, setMarkup] = useState("25"),
     [price, setPrice] = useState(""),
-    [draft, setDraft] = useState<Draft | null>(null);
+    [draft, setDraft] = useState<Draft | null>(null),
+    [correctionNote, setCorrectionNote] = useState("");
 
   const q = data.quotes.find((x) => x.id === id) ?? data.quotes[0];
   const matches = useMemo(
@@ -356,17 +379,24 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
       ),
     [q, data.records],
   );
-  const uniqueParts = [...new Set(matches.map((m) => m.part))].length;
   const decision = useMemo(
     () => confirmationDecision(q, matches),
     [q, matches],
   );
+  const hasEligiblePart =
+    !q.confirmed &&
+    !decision.conflict &&
+    !decision.needsClarification &&
+    decision.eligibleMatchIds.length > 0;
   const unresolved =
+    Boolean(decision.conflict) ||
     decision.needsClarification ||
     (q.replies.length > 0 && !decision.eligibleMatchIds.length);
   const state = stateName(q);
   const photo = q.files.find((f) => f.mime.startsWith("image/")) ?? null;
   const otherFiles = q.files.filter((f) => f !== photo);
+  const requestMeasurements = useMemo(() => quoteMeasurementLines(q), [q]);
+  const requestAccount = useMemo(() => resolveQuoteAccount(q), [q]);
 
   function changeQuote(next: Quote) {
     setData((d) => ({
@@ -475,14 +505,17 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
         ? q.costCents === null
           ? "Confirm current cost"
           : "Review quote price"
-        : q.clarification && (!q.replies.length || unresolved)
-          ? "Check customer reply"
-          : q.replies.length
-            ? "Review matching parts"
-            : uniqueParts > 1
-              ? "Draft clarification"
-              : uniqueParts
-                ? "Review suggested part"
+        : decision.conflict
+          ? "Resolve evidence conflict"
+          : hasEligiblePart
+            ? decision.resolvedOrigin === "customer_selection" ||
+              decision.resolvedOrigin === "customer_reply"
+              ? "Review matching parts"
+              : "Review suggested part"
+            : q.clarification && (!q.replies.length || unresolved)
+              ? "Check customer reply"
+              : matches.length > 0
+                ? "Draft clarification"
                 : "Request more details";
 
   function nextStep() {
@@ -492,18 +525,16 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
       return;
     }
     if (q.confirmed) return open("pricing");
+    if (decision.conflict || hasEligiblePart) return open("sources");
     if (q.clarification && (!q.replies.length || unresolved))
       return open("reply");
-    open(
-      (q.replies.length && !unresolved) || uniqueParts === 1
-        ? "sources"
-        : "clarification",
-    );
+    open("clarification");
   }
 
   const dossierProps: DossierProps = {
     q,
     matches,
+    decision,
     photo,
     otherFiles,
     phase,
@@ -873,10 +904,22 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
               <div className="source-meta">
                 <ChannelIcon channel={q.channel} size={16} />
                 <span>
-                  {q.customer} · {q.email} · {q.channel}
+                  {requestAccount.company && requestAccount.contactName
+                    ? `${requestAccount.company} · Contact: ${requestAccount.contactName} · ${q.email} · ${q.channel}`
+                    : `${q.customer} · ${q.email} · ${q.channel}`}
                 </span>
               </div>
               <p className="request">{q.notes}</p>
+              {requestMeasurements.length > 0 && (
+                <div className="reply" data-owner-measurements="true">
+                  <b>Recorded measurements</b>
+                  <p className="preserve">
+                    {requestMeasurements
+                      .map((m) => `${m.label}: ${m.formatted} (${m.provenance.replace(/_/g, " ")})`)
+                      .join("\n")}
+                  </p>
+                </div>
+              )}
               {q.evidence && (
                 <div className="reply">
                   <b>
@@ -942,6 +985,158 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
           )}
           {panel === "sources" && (
             <div className="stack">
+              {!q.confirmed && decision.conflict && (
+                <div
+                  className="evidence-conflict"
+                  role="alert"
+                  data-evidence-conflict="true"
+                >
+                  <div className="evidence-conflict-head">
+                    <AlertTriangle size={16} />
+                    <b>Conflicting evidence — confirmation blocked</b>
+                  </div>
+                  <p>{decision.conflict.summary}</p>
+                  <ul className="evidence-compare-list">
+                    <li>
+                      <b>Customer selection:</b> {decision.conflict.customerWording}{" "}
+                      <span className="evidence-origin">
+                        ({decision.conflict.customerSource})
+                      </span>
+                    </li>
+                    {decision.conflict.conflictingItems.map((item) => (
+                      <li key={item.id}>
+                        <b>Unconfirmed OCR reading:</b> {item.wording}{" "}
+                        <span className="evidence-origin">({item.source})</span>
+                        <div className="evidence-item-actions">
+                          {item.sourceUrl && (
+                            <a
+                              href={item.sourceUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              Inspect original ↗
+                            </a>
+                          )}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={busy}
+                            onClick={async () => {
+                              const r = await act("resolve-evidence", {
+                                resolution: "dismiss_ocr",
+                                evidenceId: item.id,
+                              });
+                              if (r) {
+                                setActivity(
+                                  "Dismissed misread OCR suggestion after review.",
+                                );
+                              }
+                            }}
+                          >
+                            Dismiss OCR reading
+                          </Button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="evidence-correction-form">
+                    <label>
+                      Or record a customer correction
+                      <textarea
+                        rows={2}
+                        value={correctionNote}
+                        placeholder="e.g. Customer confirmed by phone it is the 4-inch heater G4A87-L12."
+                        onChange={(e) => setCorrectionNote(e.target.value)}
+                      />
+                    </label>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={busy || !correctionNote.trim()}
+                      onClick={async () => {
+                        const text = correctionNote.trim();
+                        const r = await act("resolve-evidence", {
+                          resolution: "customer_correction",
+                          text,
+                        });
+                        if (r) {
+                          setCorrectionNote("");
+                          setActivity("Recorded customer correction: “" + text + "”");
+                        }
+                      }}
+                    >
+                      Record customer correction
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {!q.confirmed &&
+                !decision.conflict &&
+                decision.resolvedOrigin === "customer_selection" &&
+                decision.resolvedPart && (
+                  <div
+                    className="evidence-selection"
+                    data-customer-selection="true"
+                  >
+                    <b>
+                      Customer selected {decision.resolvedPart}
+                    </b>
+                    <p>
+                      {decision.resolvedWording}
+                      {decision.resolvedSource
+                        ? ` · ${decision.resolvedSource}`
+                        : ""}
+                    </p>
+                    <small>
+                      Unconfirmed until you click Confirm below.
+                    </small>
+                  </div>
+                )}
+              {!q.confirmed &&
+                !decision.conflict &&
+                decision.pendingOcrPartItems.length > 0 && (
+                  <div
+                    className="evidence-pending-ocr"
+                    data-pending-ocr="true"
+                  >
+                    <b>Unconfirmed OCR reading (not eligible on its own)</b>
+                    <ul className="evidence-compare-list">
+                      {decision.pendingOcrPartItems.map((item) => (
+                        <li key={item.id}>
+                          {item.wording}{" "}
+                          <span className="evidence-origin">({item.source})</span>
+                          <div className="evidence-item-actions">
+                            {item.sourceUrl && (
+                              <a
+                                href={item.sourceUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                Inspect original ↗
+                              </a>
+                            )}
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() =>
+                                void act("resolve-evidence", {
+                                  resolution: "dismiss_ocr",
+                                  evidenceId: item.id,
+                                })
+                              }
+                            >
+                              Dismiss OCR reading
+                            </Button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               {q.replies.map((r) => (
                 <div className="reply" key={r.id}>
                   <b>Customer reply</b>

@@ -70,14 +70,22 @@ function parseClearSpecsFromOcrText(text: string): Partial<CustomerExtractFields
   if (voltMatch) result.voltage = `${voltMatch[1]} V`;
   const wattMatch = text.match(/\b(\d{2,5})\s*(?:w|watts?)\b/i);
   if (wattMatch) result.wattage = `${wattMatch[1]} W`;
-  const lenMatch = text.match(
+  const lenInMatch = text.match(
     /\b(\d+(?:\.\d+)?)\s*(?:in\.?\s*long|-?inch(?:es)?)\b/i,
   );
-  if (lenMatch) result.length = `${lenMatch[1]} in`;
-  const diaMatch = text.match(
+  const lenMmMatch = text.match(
+    /\b(\d+(?:\.\d+)?)\s*(?:mm\.?|millimet(?:er|re)s?)\s*(?:long|length)\b/i,
+  );
+  if (lenInMatch) result.length = `${lenInMatch[1]} in`;
+  else if (lenMmMatch) result.length = `${lenMmMatch[1]} mm`;
+  const diaInMatch = text.match(
     /\b(0?\.\d+|\d+\/\d+)\s*(?:in\.?|")?\s*(?:dia\.?|diameter)\b/i,
   );
-  if (diaMatch) result.diameter = `${diaMatch[1]} in`;
+  const diaMmMatch = text.match(
+    /\b(\d+(?:\.\d+)?)\s*(?:mm\.?|millimet(?:er|re)s?)\s*(?:dia\.?|diameter|o\.?d\.?)\b/i,
+  );
+  if (diaMmMatch) result.diameter = `${diaMmMatch[1]} mm`;
+  else if (diaInMatch) result.diameter = `${diaInMatch[1]} in`;
   return result;
 }
 

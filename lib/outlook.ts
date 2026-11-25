@@ -260,7 +260,14 @@ export async function prepareDraft(
             q.title,
           singleValueExtendedProperties: properties,
           body: { contentType: "Text", content: body },
-          toRecipients: [{ emailAddress: { address: q.email } }],
+          toRecipients: [
+            {
+              emailAddress: {
+                address: q.email,
+                ...(q.contactName ? { name: q.contactName } : {}),
+              },
+            },
+          ],
         });
     receipt.id = message.id;
     receipt.url = message.webLink;

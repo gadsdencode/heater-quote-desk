@@ -1,6 +1,14 @@
 import { z } from "zod";
 import catalog from "@/data/watlow.json";
-import { catalogSpecs, type Attachment } from "./domain";
+import {
+  catalogSpecs,
+  formatMeasurement,
+  normalizeTrackedMeasurement,
+  toStructuredMeasurement,
+  type Attachment,
+  type PartEvidenceItem,
+  type QuoteMeasurements,
+} from "./domain";
 
 export const PROVENANCE_VALUES = [
   "customer_provided",
@@ -16,9 +24,23 @@ export const trackedFieldSchema = z.object({
   value: z.string().trim().max(120),
   provenance: z.enum(PROVENANCE_VALUES),
   note: z.string().trim().max(240).optional(),
+  unit: z.enum(["in", "mm"]).nullable().optional(),
+  numericValue: z.number().finite().positive().nullable().optional(),
 });
 
 export type TrackedField = z.infer<typeof trackedFieldSchema>;
+
+export const customerPartSelectionSchema = z.object({
+  kind: z.enum(["explicit_choice", "correction", "withdrawal"]),
+  part: z.string().trim().max(120).nullable(),
+  lengthIn: z.number().positive().max(1000).nullable().optional(),
+  wording: z.string().trim().min(1).max(300),
+  source: z.string().trim().min(1).max(200),
+  sourceUrl: z.string().trim().max(300).optional(),
+  recordedAt: z.string().trim().max(64).optional(),
+});
+
+export type CustomerPartSelection = z.infer<typeof customerPartSelectionSchema>;
 
 export const ocrSuggestionFieldValues = [
   "manufacturer",
@@ -110,10 +132,13 @@ export type CustomerDraft = {
   phone: string;
   quantity: number;
 
-  // Attachments, OCR suggestions, public catalog note & verification items
+  // Attachments, OCR suggestions, public catalog selection & verification items
   attachments: CustomerAttachment[];
   ocrSuggestions: OcrSuggestion[];
   suggestedCatalogPart: string | null;
+  seenCatalogParts?: string[];
+  customerSelection?: CustomerPartSelection | null;
+  selectionHistory?: CustomerPartSelection[];
   unresolvedItems: string[];
 
   // Server-saved submission receipt
@@ -177,6 +202,8 @@ export const customerDraftPatchSchema = z.object({
   quantity: z.number().int().min(1).max(10000).optional(),
   ocrSuggestions: z.array(ocrSuggestionSchema).max(40).optional(),
   suggestedCatalogPart: z.string().trim().max(120).nullable().optional(),
+  seenCatalogParts: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+  customerSelection: customerPartSelectionSchema.nullable().optional(),
   unresolvedItems: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
 });
 
@@ -190,6 +217,91 @@ export const ALLOWED_CUSTOMER_MIMES = [
   "image/webp",
   "application/pdf",
 ] as const;
+
+function normalizePartKey(part: string): string {
+  return part.toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+
+function findCatalogEntry(part: string | null | undefined) {
+  if (!part || !part.trim()) return null;
+  const key = normalizePartKey(part);
+  return catalog.find((p) => normalizePartKey(p.part) === key) ?? null;
+}
+
+function findCatalogEntryByLength(lengthIn: number | null | undefined) {
+  if (typeof lengthIn !== "number" || !Number.isFinite(lengthIn) || lengthIn <= 0) {
+    return null;
+  }
+  const hits = catalog.filter((p) => Math.abs(p.lengthIn - lengthIn) <= 0.05);
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function validateCustomerSelection(
+  raw: CustomerPartSelection,
+): CustomerPartSelection {
+  const recordedAt = raw.recordedAt || new Date().toISOString();
+  if (raw.kind === "withdrawal") {
+    return {
+      kind: "withdrawal",
+      part: null,
+      lengthIn: null,
+      wording: raw.wording.trim(),
+      source: raw.source.trim(),
+      recordedAt,
+    };
+  }
+  const catalogMatch =
+    findCatalogEntry(raw.part) ?? findCatalogEntryByLength(raw.lengthIn);
+  if (catalogMatch) {
+    return {
+      kind: raw.kind,
+      part: catalogMatch.part,
+      lengthIn: catalogMatch.lengthIn,
+      wording: raw.wording.trim(),
+      source: raw.source.trim() || "Watlow catalog · p. " + catalogMatch.page,
+      sourceUrl: raw.sourceUrl || catalogMatch.url,
+      recordedAt,
+    };
+  }
+  return {
+    kind: raw.kind,
+    part: raw.part?.trim() || null,
+    ...(raw.lengthIn !== undefined ? { lengthIn: raw.lengthIn } : {}),
+    wording: raw.wording.trim(),
+    source: raw.source.trim(),
+    ...(raw.sourceUrl ? { sourceUrl: raw.sourceUrl } : {}),
+    recordedAt,
+  };
+}
+
+function appendSelectionHistory(
+  history: CustomerPartSelection[],
+  entry: CustomerPartSelection,
+): CustomerPartSelection[] {
+  const prev = history.at(-1);
+  if (
+    prev &&
+    prev.kind === entry.kind &&
+    prev.part === entry.part &&
+    prev.wording === entry.wording &&
+    prev.source === entry.source
+  ) {
+    return history;
+  }
+  return [...history.slice(-19), entry];
+}
+
+function formatDraftMeasurement(
+  field: TrackedField | null | undefined,
+  draftUnit: "in" | "mm",
+  unknownLabel = "Unknown",
+): string {
+  if (!field) return "";
+  return formatMeasurement(field, {
+    fallbackUnit: field.unit === undefined ? draftUnit : null,
+    unknownLabel,
+  });
+}
 
 export function createEmptyCustomerDraft(id: string): CustomerDraft {
   const now = new Date().toISOString();
@@ -224,6 +336,9 @@ export function createEmptyCustomerDraft(id: string): CustomerDraft {
     attachments: [],
     ocrSuggestions: [],
     suggestedCatalogPart: null,
+    seenCatalogParts: [],
+    customerSelection: null,
+    selectionHistory: [],
     unresolvedItems: [],
     submittedQuoteId: null,
     submittedReference: null,
@@ -312,24 +427,40 @@ export function computeUnresolvedItems(draft: CustomerDraft): string[] {
   } else if (draft.voltage?.provenance === "unknown") {
     pushUnique("Voltage unknown");
   } else if (draft.voltage?.provenance === "ocr_suggested") {
-    pushUnique(`Voltage (${draft.voltage.value} suggested from attachment, unconfirmed)`);
+    pushUnique(
+      `Voltage (${draft.voltage.value} suggested from attachment, unconfirmed)`,
+    );
   }
   if (draft.wattage?.provenance === "customer_uncertain") {
     pushUnique(`Wattage (${draft.wattage.value} is an uncertain clue)`);
   } else if (draft.wattage?.provenance === "unknown") {
     pushUnique("Wattage unknown");
   }
+  const formattedLength = formatDraftMeasurement(
+    draft.lengthValue,
+    draft.dimensionsUnit,
+  );
   if (draft.lengthValue?.provenance === "unknown") {
     pushUnique("Heater length not yet confirmed");
   } else if (draft.lengthValue?.provenance === "customer_uncertain") {
-    pushUnique(`Heater length (${draft.lengthValue.value} is an uncertain clue)`);
+    pushUnique(`Heater length (${formattedLength} is an uncertain clue)`);
   } else if (draft.lengthValue?.provenance === "ocr_suggested") {
-    pushUnique(`Heater length (${draft.lengthValue.value} suggested from attachment, unconfirmed)`);
+    pushUnique(
+      `Heater length (${formattedLength} suggested from attachment, unconfirmed)`,
+    );
   }
+  const formattedDiameter = formatDraftMeasurement(
+    draft.diameterValue,
+    draft.dimensionsUnit,
+  );
   if (draft.diameterValue?.provenance === "unknown") {
     pushUnique("Heater diameter not yet confirmed");
   } else if (draft.diameterValue?.provenance === "customer_uncertain") {
-    pushUnique(`Heater diameter (${draft.diameterValue.value} is an uncertain clue)`);
+    pushUnique(`Heater diameter (${formattedDiameter} is an uncertain clue)`);
+  } else if (draft.diameterValue?.provenance === "ocr_suggested") {
+    pushUnique(
+      `Heater diameter (${formattedDiameter} suggested from attachment, unconfirmed)`,
+    );
   }
   if (draft.earlierOrderRef.trim()) {
     pushUnique(
@@ -364,6 +495,9 @@ export function applyDraftPatch(
 ): CustomerDraft {
   const next: CustomerDraft = {
     ...current,
+    seenCatalogParts: [...(current.seenCatalogParts ?? [])],
+    customerSelection: current.customerSelection ?? null,
+    selectionHistory: [...(current.selectionHistory ?? [])],
     updatedAt: new Date().toISOString(),
   };
 
@@ -391,15 +525,58 @@ export function applyDraftPatch(
   }
   if (patch.partNumberUnknown !== undefined) {
     next.partNumberUnknown = patch.partNumberUnknown;
+    if (patch.partNumberUnknown && patch.partNumber === undefined) {
+      next.partNumber = "";
+    }
   }
   if (patch.machine !== undefined) next.machine = patch.machine;
   if (patch.voltage !== undefined) next.voltage = patch.voltage;
   if (patch.wattage !== undefined) next.wattage = patch.wattage;
-  if (patch.lengthValue !== undefined) next.lengthValue = patch.lengthValue;
-  if (patch.diameterValue !== undefined) next.diameterValue = patch.diameterValue;
-  if (patch.dimensionsUnit !== undefined) {
+
+  // Before changing dimensionsUnit, preserve any legacy unit-less saved measurement
+  // with its previous unit so changing the unit selector never silently reinterprets it.
+  if (
+    patch.dimensionsUnit !== undefined &&
+    patch.dimensionsUnit !== current.dimensionsUnit
+  ) {
+    if (
+      patch.lengthValue === undefined &&
+      next.lengthValue &&
+      next.lengthValue.provenance !== "unknown" &&
+      next.lengthValue.unit === undefined
+    ) {
+      next.lengthValue = normalizeTrackedMeasurement(
+        next.lengthValue,
+        current.dimensionsUnit,
+      );
+    }
+    if (
+      patch.diameterValue === undefined &&
+      next.diameterValue &&
+      next.diameterValue.provenance !== "unknown" &&
+      next.diameterValue.unit === undefined
+    ) {
+      next.diameterValue = normalizeTrackedMeasurement(
+        next.diameterValue,
+        current.dimensionsUnit,
+      );
+    }
     next.dimensionsUnit = patch.dimensionsUnit;
   }
+
+  const effectiveUnit = patch.dimensionsUnit ?? next.dimensionsUnit;
+
+  if (patch.lengthValue !== undefined) {
+    next.lengthValue = patch.lengthValue
+      ? normalizeTrackedMeasurement(patch.lengthValue, effectiveUnit)
+      : null;
+  }
+  if (patch.diameterValue !== undefined) {
+    next.diameterValue = patch.diameterValue
+      ? normalizeTrackedMeasurement(patch.diameterValue, effectiveUnit)
+      : null;
+  }
+
   if (patch.earlierOrderRef !== undefined) {
     next.earlierOrderRef = patch.earlierOrderRef;
   }
@@ -418,9 +595,101 @@ export function applyDraftPatch(
   if (patch.ocrSuggestions !== undefined) {
     next.ocrSuggestions = patch.ocrSuggestions;
   }
-  if (patch.suggestedCatalogPart !== undefined) {
-    next.suggestedCatalogPart = patch.suggestedCatalogPart;
+
+  if (patch.seenCatalogParts !== undefined) {
+    const validatedSeen = patch.seenCatalogParts
+      .map((p) => findCatalogEntry(p)?.part)
+      .filter((p): p is string => Boolean(p));
+    next.seenCatalogParts = [
+      ...new Set([...(next.seenCatalogParts ?? []), ...validatedSeen]),
+    ];
   }
+
+  if (patch.customerSelection !== undefined) {
+    if (patch.customerSelection === null) {
+      next.customerSelection = null;
+    } else {
+      const validated = validateCustomerSelection(patch.customerSelection);
+      next.customerSelection = validated;
+      next.selectionHistory = appendSelectionHistory(
+        next.selectionHistory ?? [],
+        validated,
+      );
+      if (validated.kind === "withdrawal") {
+        next.suggestedCatalogPart = null;
+      } else if (validated.part && findCatalogEntry(validated.part)) {
+        next.suggestedCatalogPart = validated.part;
+      }
+    }
+  } else if (patch.lengthValue?.provenance === "unknown") {
+    const withdrawal = validateCustomerSelection({
+      kind: "withdrawal",
+      part: null,
+      lengthIn: null,
+      wording: patch.lengthValue.note || "Customer not sure of heater length",
+      source: "Customer intake",
+    });
+    next.customerSelection = withdrawal;
+    next.selectionHistory = appendSelectionHistory(
+      next.selectionHistory ?? [],
+      withdrawal,
+    );
+    next.suggestedCatalogPart = null;
+  } else if (patch.lengthValue?.provenance === "customer_uncertain") {
+    next.suggestedCatalogPart = null;
+    if (
+      next.customerSelection &&
+      next.customerSelection.kind !== "withdrawal"
+    ) {
+      const withdrawal = validateCustomerSelection({
+        kind: "withdrawal",
+        part: null,
+        lengthIn: null,
+        wording: "Customer marked heater length as uncertain",
+        source: "Customer intake",
+      });
+      next.customerSelection = withdrawal;
+      next.selectionHistory = appendSelectionHistory(
+        next.selectionHistory ?? [],
+        withdrawal,
+      );
+    }
+  }
+
+  if (patch.suggestedCatalogPart !== undefined) {
+    if (patch.suggestedCatalogPart === null) {
+      next.suggestedCatalogPart = null;
+    } else {
+      const entry = findCatalogEntry(patch.suggestedCatalogPart);
+      next.suggestedCatalogPart = entry ? entry.part : null;
+      if (
+        entry &&
+        patch.customerSelection === undefined &&
+        (next.lengthValue?.provenance === "customer_provided" ||
+          next.lengthValue?.provenance === "customer_confirmed")
+      ) {
+        const isCorrection = Boolean(
+          next.customerSelection &&
+            next.customerSelection.part &&
+            next.customerSelection.part !== entry.part,
+        );
+        const selection = validateCustomerSelection({
+          kind: isCorrection ? "correction" : "explicit_choice",
+          part: entry.part,
+          lengthIn: entry.lengthIn,
+          wording: `Selected ${entry.lengthIn}-inch heater (${entry.part})`,
+          source: "Watlow catalog · p. " + entry.page,
+          sourceUrl: entry.url,
+        });
+        next.customerSelection = selection;
+        next.selectionHistory = appendSelectionHistory(
+          next.selectionHistory ?? [],
+          selection,
+        );
+      }
+    }
+  }
+
   if (patch.unresolvedItems !== undefined) {
     next.unresolvedItems = patch.unresolvedItems;
   }
@@ -445,6 +714,19 @@ export function applyDraftPatch(
  * Customer-safe projection of a draft (never exposes internal quote UUIDs or owner fields).
  */
 export function toCustomerSafeDraft(draft: CustomerDraft) {
+  const safeLength = draft.lengthValue
+    ? normalizeTrackedMeasurement(
+        draft.lengthValue,
+        draft.lengthValue.unit === undefined ? draft.dimensionsUnit : null,
+      )
+    : null;
+  const safeDiameter = draft.diameterValue
+    ? normalizeTrackedMeasurement(
+        draft.diameterValue,
+        draft.diameterValue.unit === undefined ? draft.dimensionsUnit : null,
+      )
+    : null;
+
   return {
     id: draft.id,
     rev: draft.rev,
@@ -461,8 +743,8 @@ export function toCustomerSafeDraft(draft: CustomerDraft) {
     machine: draft.machine,
     voltage: draft.voltage,
     wattage: draft.wattage,
-    lengthValue: draft.lengthValue,
-    diameterValue: draft.diameterValue,
+    lengthValue: safeLength,
+    diameterValue: safeDiameter,
     dimensionsUnit: draft.dimensionsUnit,
     earlierOrderRef: draft.earlierOrderRef,
     neededByDate: draft.neededByDate,
@@ -476,9 +758,13 @@ export function toCustomerSafeDraft(draft: CustomerDraft) {
     attachments: draft.attachments,
     ocrSuggestions: draft.ocrSuggestions,
     suggestedCatalogPart: draft.suggestedCatalogPart,
+    seenCatalogParts: draft.seenCatalogParts ?? [],
+    customerSelection: draft.customerSelection ?? null,
     unresolvedItems: computeUnresolvedItems(draft),
     receipt:
-      draft.status === "submitted" && draft.submittedReference && draft.submittedAt
+      draft.status === "submitted" &&
+      draft.submittedReference &&
+      draft.submittedAt
         ? buildCustomerReceipt(draft)
         : null,
   };
@@ -505,15 +791,23 @@ export function buildCustomerReceipt(draft: CustomerDraft): CustomerReceipt {
   const confirmedDetails: CustomerReceipt["confirmedDetails"] = [];
   const uncertainClues: CustomerReceipt["uncertainClues"] = [];
 
-  const classify = (label: string, field: TrackedField | null) => {
+  const classify = (
+    label: string,
+    field: TrackedField | null,
+    isMeasurement = false,
+  ) => {
     if (!field || !field.value.trim()) return;
+    const displayValue = isMeasurement
+      ? formatDraftMeasurement(field, draft.dimensionsUnit)
+      : field.value;
+    if (!displayValue) return;
     if (
       field.provenance === "customer_confirmed" ||
       field.provenance === "customer_provided"
     ) {
       confirmedDetails.push({
         label,
-        value: field.value,
+        value: displayValue,
         origin: originLabel(field.provenance),
       });
     } else if (
@@ -522,7 +816,7 @@ export function buildCustomerReceipt(draft: CustomerDraft): CustomerReceipt {
     ) {
       uncertainClues.push({
         label,
-        value: field.value,
+        value: displayValue,
         note: field.note || originLabel(field.provenance),
       });
     }
@@ -551,8 +845,8 @@ export function buildCustomerReceipt(draft: CustomerDraft): CustomerReceipt {
   }
   classify("Voltage", draft.voltage);
   classify("Wattage", draft.wattage);
-  classify("Length", draft.lengthValue);
-  classify("Diameter", draft.diameterValue);
+  classify("Length", draft.lengthValue, true);
+  classify("Diameter", draft.diameterValue, true);
 
   return {
     reference: draft.submittedReference || "",
@@ -608,8 +902,9 @@ export function validateDraftForSubmission(draft: CustomerDraft): string[] {
 
 /**
  * Builds the owner-queue Quote payload from a validated CustomerDraft.
- * Preserves customer wording, contact details, quantity, attachments (mapped to owner /api/files/:id),
- * confirmed specs, uncertain clues, OCR provenance, and unresolved items.
+ * Preserves structured company + contact identity, structured measurements
+ * with units, structured part selection vs. seen catalog vs. pending OCR
+ * evidence, original wording, quantity, and attachments.
  * Always leaves part confirmation, current cost, selling price, and approval pending.
  */
 export function buildOwnerQuoteFromDraft(
@@ -617,9 +912,11 @@ export function buildOwnerQuoteFromDraft(
   ownerFiles: Attachment[],
 ) {
   const title = (draft.title.trim() || generateRequestTitle(draft)).slice(0, 160);
-  const customerLabel = draft.company.trim()
-    ? `${draft.company.trim()} (${draft.contactName.trim()})`
-    : draft.contactName.trim();
+  const company = draft.company.trim();
+  const contactName = draft.contactName.trim();
+  const customerLabel = company
+    ? `${company} (${contactName})`
+    : contactName;
 
   const original = draft.originalMessage.trim();
   const currentDesc = draft.description.trim();
@@ -641,11 +938,155 @@ export function buildOwnerQuoteFromDraft(
     );
   }
 
+  const structuredLength = toStructuredMeasurement(
+    draft.lengthValue,
+    draft.lengthValue?.unit === undefined ? draft.dimensionsUnit : null,
+  );
+  const structuredDiameter = toStructuredMeasurement(
+    draft.diameterValue,
+    draft.diameterValue?.unit === undefined ? draft.dimensionsUnit : null,
+  );
+  const measurements: QuoteMeasurements = {
+    length: structuredLength,
+    diameter: structuredDiameter,
+    preferredUnit: draft.dimensionsUnit,
+  };
+
+  // Build structured part evidence distinguishing:
+  // - catalog suggestions only seen by the customer
+  // - explicit customer choices, corrections, and withdrawals
+  // - customer-confirmed OCR suggestions
+  // - pending unconfirmed OCR readings
+  const partEvidence: PartEvidenceItem[] = [];
+
+  for (const seenPart of draft.seenCatalogParts ?? []) {
+    const entry = findCatalogEntry(seenPart);
+    if (!entry) continue;
+    partEvidence.push({
+      id: "seen-" + entry.part,
+      kind: "catalog_suggestion_seen",
+      part: entry.part,
+      wording: `Viewed public catalog candidate ${entry.part} (${entry.lengthIn} in)`,
+      source: "Watlow catalog · p. " + entry.page,
+      sourceUrl: entry.url,
+    });
+  }
+
+  const rawSelections =
+    draft.selectionHistory && draft.selectionHistory.length > 0
+      ? draft.selectionHistory
+      : draft.customerSelection
+        ? [draft.customerSelection]
+        : [];
+
+  rawSelections.forEach((sel, idx) => {
+    const validated = validateCustomerSelection(sel);
+    partEvidence.push({
+      id: `sel-${idx + 1}`,
+      kind:
+        validated.kind === "withdrawal"
+          ? "customer_withdrawal"
+          : validated.kind === "correction"
+            ? "customer_correction"
+            : "customer_choice",
+      part: validated.part,
+      wording: validated.wording,
+      source: validated.source,
+      ...(validated.sourceUrl ? { sourceUrl: validated.sourceUrl } : {}),
+      ...(validated.recordedAt ? { recordedAt: validated.recordedAt } : {}),
+    });
+  });
+
+  // Legacy fallback: if a draft had suggestedCatalogPart set with a firm length
+  // before selectionHistory existed, carry that validated selection forward.
+  if (
+    rawSelections.length === 0 &&
+    draft.suggestedCatalogPart &&
+    (draft.lengthValue?.provenance === "customer_provided" ||
+      draft.lengthValue?.provenance === "customer_confirmed")
+  ) {
+    const entry = findCatalogEntry(draft.suggestedCatalogPart);
+    if (entry) {
+      partEvidence.push({
+        id: "sel-catalog-" + entry.part,
+        kind: "customer_choice",
+        part: entry.part,
+        wording: `Selected ${entry.lengthIn}-inch heater (${entry.part})`,
+        source: "Watlow catalog · p. " + entry.page,
+        sourceUrl: entry.url,
+      });
+    }
+  }
+
+  const acceptedOcrParts = new Set(
+    draft.ocrSuggestions
+      .filter((s) => s.status === "accepted" && s.field === "partNumber")
+      .map((s) => normalizePartKey(s.suggestedValue)),
+  );
+  const selectedParts = new Set(
+    partEvidence
+      .filter(
+        (e) =>
+          (e.kind === "customer_choice" || e.kind === "customer_correction") &&
+          e.part,
+      )
+      .map((e) => normalizePartKey(e.part!)),
+  );
+
+  if (
+    draft.partNumber.trim() &&
+    !draft.partNumberUnknown &&
+    !acceptedOcrParts.has(normalizePartKey(draft.partNumber)) &&
+    !selectedParts.has(normalizePartKey(draft.partNumber))
+  ) {
+    const entry = findCatalogEntry(draft.partNumber);
+    partEvidence.push({
+      id: "form-part-number",
+      kind: "customer_choice",
+      part: entry ? entry.part : draft.partNumber.trim(),
+      field: "partNumber",
+      wording: `Entered part number ${draft.partNumber.trim()}`,
+      source: entry
+        ? `Customer intake form (Watlow catalog · p. ${entry.page})`
+        : "Customer intake form",
+      ...(entry ? { sourceUrl: entry.url } : {}),
+    });
+  }
+
+  for (const s of draft.ocrSuggestions) {
+    if (s.status === "dismissed") continue;
+    const ownerFileUrl = "/api/files/" + s.fileId;
+    const catalogMatch =
+      s.field === "partNumber" ? findCatalogEntry(s.suggestedValue) : null;
+    const partValue =
+      s.field === "partNumber"
+        ? catalogMatch
+          ? catalogMatch.part
+          : s.suggestedValue.trim() || null
+        : null;
+    partEvidence.push({
+      id: "ocr-" + s.id,
+      kind:
+        s.status === "accepted"
+          ? "customer_confirmed_ocr"
+          : "pending_ocr_suggestion",
+      part: partValue,
+      field: s.field,
+      wording: `${s.label}: ${s.suggestedValue}`,
+      source:
+        s.status === "accepted"
+          ? `Customer confirmed OCR from ${s.fileName}`
+          : `Unconfirmed OCR from ${s.fileName}`,
+      sourceUrl: ownerFileUrl,
+      fileName: s.fileName,
+    });
+  }
+
   const evidenceLines: string[] = [];
   evidenceLines.push("Intake source: Web customer request");
   evidenceLines.push(
-    `Contact: ${draft.contactName.trim()} · ${draft.contactEmail.trim()}` +
-      (draft.company.trim() ? ` · ${draft.company.trim()}` : "") +
+    `Contact: ${contactName} · ${draft.contactEmail.trim()}` +
+      (company ? ` · ${company}` : "") +
       (draft.phone.trim() ? ` · ${draft.phone.trim()}` : ""),
   );
   if (draft.neededByDate.trim()) {
@@ -663,18 +1104,45 @@ export function buildOwnerQuoteFromDraft(
     evidenceLines.push(`Machine / application: ${draft.machine.trim()} (customer provided)`);
   }
 
-  const formatTracked = (label: string, f: TrackedField | null) => {
+  const latestSelection = [...partEvidence]
+    .reverse()
+    .find(
+      (e) =>
+        e.kind === "customer_choice" ||
+        e.kind === "customer_correction" ||
+        e.kind === "customer_withdrawal",
+    );
+  if (latestSelection) {
+    if (latestSelection.kind === "customer_withdrawal") {
+      evidenceLines.push(
+        `Customer selection: Withdrawn / not sure (${latestSelection.wording})`,
+      );
+    } else if (latestSelection.part) {
+      evidenceLines.push(
+        `Customer selection: ${latestSelection.part} — ${latestSelection.wording} (${latestSelection.source}; unconfirmed until owner review)`,
+      );
+    }
+  }
+
+  const formatTracked = (
+    label: string,
+    f: TrackedField | null,
+    isMeasurement = false,
+  ) => {
     if (!f || !f.value.trim()) return;
+    const displayValue = isMeasurement
+      ? formatDraftMeasurement(f, draft.dimensionsUnit)
+      : f.value;
     if (f.provenance === "customer_confirmed") {
-      evidenceLines.push(`${label}: ${f.value} (customer confirmed)`);
+      evidenceLines.push(`${label}: ${displayValue} (customer confirmed)`);
     } else if (f.provenance === "customer_provided") {
-      evidenceLines.push(`${label}: ${f.value} (customer provided)`);
+      evidenceLines.push(`${label}: ${displayValue} (customer provided)`);
     } else if (f.provenance === "customer_uncertain") {
       evidenceLines.push(
-        `${label}: ${f.value} (customer uncertain clue — needs verification${f.note ? `; ${f.note}` : ""})`,
+        `${label}: ${displayValue} (customer uncertain clue — needs verification${f.note ? `; ${f.note}` : ""})`,
       );
     } else if (f.provenance === "ocr_suggested") {
-      evidenceLines.push(`${label}: ${f.value} (OCR suggested — unconfirmed)`);
+      evidenceLines.push(`${label}: ${displayValue} (OCR suggested — unconfirmed)`);
     } else {
       evidenceLines.push(`${label}: Unknown (customer not sure — team to verify)`);
     }
@@ -682,8 +1150,8 @@ export function buildOwnerQuoteFromDraft(
 
   formatTracked("Voltage", draft.voltage);
   formatTracked("Wattage", draft.wattage);
-  formatTracked("Length", draft.lengthValue);
-  formatTracked("Diameter", draft.diameterValue);
+  formatTracked("Length", draft.lengthValue, true);
+  formatTracked("Diameter", draft.diameterValue, true);
 
   if (draft.earlierOrderRef.trim()) {
     evidenceLines.push(
@@ -723,9 +1191,14 @@ export function buildOwnerQuoteFromDraft(
   return {
     title,
     customer: customerLabel.slice(0, 160),
+    company,
+    contactName,
+    draftId: draft.id,
     email: draft.contactEmail.trim(),
     notes: noteParts.join("\n").slice(0, 24000),
     evidence: evidenceLines.join("\n").slice(0, 6000),
+    measurements,
+    partEvidence,
     quantity: draft.quantity,
     channel: "Web" as const,
     files: ownerFiles,
