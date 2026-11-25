@@ -26,14 +26,13 @@ import {
   Sparkles,
   Trash2,
   User,
-  Waves,
   X,
   ZoomIn,
 } from "lucide-react";
 import { Button } from "./ui/button";
 import { Dialog } from "./dialog";
 import { ReceiptAccountOffer } from "./receipt-account-offer";
-import { SuggestionConfirmShell } from "./shared/quote-ui";
+import { BrandMark, SuggestionConfirmShell } from "./shared/quote-ui";
 import type { CustomerIntakeTarget } from "./customer-copilot";
 import {
   extractCustomerFilesApi,
@@ -951,9 +950,7 @@ export function CustomerIntake({
       <div className="app">
         <header className="appbar">
           <div className="brand">
-            <span className="brandmark">
-              <Waves aria-hidden />
-            </span>
+            <BrandMark header />
             <span>
               Heaters &amp; Controls Co.<small>Request a quote</small>
             </span>
@@ -990,9 +987,7 @@ export function CustomerIntake({
 
       <header className="appbar">
         <div className="brand">
-          <span className="brandmark">
-            <Waves aria-hidden />
-          </span>
+          <BrandMark header />
           <span>
             Heaters &amp; Controls Co.<small>Request a quote</small>
           </span>

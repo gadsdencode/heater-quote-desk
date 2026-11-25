@@ -153,27 +153,26 @@ a {
 }
 .brandmark,
 .heat-mark {
-  width: 36px;
-  height: 36px;
+  width: 42px;
+  height: 42px;
   border-radius: 10px;
-  color: var(--brass);
-  background: var(--red);
+  background: #ffffff;
+  border: 1px solid var(--rule);
+  padding: 2px;
+  overflow: hidden;
 }
-.brandmark svg,
-.heat-mark svg {
-  transform: rotate(-90deg);
-  stroke-width: 2.5;
-  width: 22px;
-  height: 22px;
+.brandmark img,
+.heat-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
 }
 .heat-mark.small {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: 7px;
-}
-.heat-mark.small svg {
-  width: 15px;
-  height: 15px;
+  padding: 1px;
 }
 .appbar nav {
   display: flex;
@@ -1780,8 +1779,8 @@ a {
 }
 .brandmark,
 .heat-mark {
-  background: var(--red-dark);
-  color: #fff4cd;
+  background: #ffffff;
+  border: 1px solid var(--rule);
 }
 .appbar nav .selected {
   background: #f4e9e8;
@@ -2091,8 +2090,8 @@ a {
     font-size: 1.06rem;
   }
   .brandmark {
-    width: 32px;
-    height: 32px;
+    width: 36px;
+    height: 36px;
     border-radius: 8px;
   }
   .bar-right {

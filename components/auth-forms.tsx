@@ -8,10 +8,10 @@ import {
   Lock,
   Mail,
   UserPlus,
-  Waves,
 } from "lucide-react";
 import { authClient } from "@/lib/auth-client";
 import { fetchSessionInfoApi } from "@/lib/customer-client";
+import { BrandMark } from "./shared/quote-ui";
 import { Button } from "./ui/button";
 
 function safeRelativeNext(raw: string | null | undefined): string | null {
@@ -36,9 +36,7 @@ function AuthShell({
     <div className="app">
       <header className="appbar">
         <Link href="/" className="brand" style={{ textDecoration: "none" }}>
-          <span className="brandmark">
-            <Waves aria-hidden />
-          </span>
+          <BrandMark header />
           <span>
             Heaters &amp; Controls Co.<small>Quote Desk</small>
           </span>

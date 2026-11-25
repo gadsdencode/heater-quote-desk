@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { money, quoteNo, type Quote } from "./domain";
 import { Problem } from "./store";
@@ -55,9 +57,40 @@ export async function quotePDF(q: Quote) {
     return y - size - 5;
   }
   page.drawRectangle({ x: 0, y: 680, width: 612, height: 112, color: green });
-  page.drawRectangle({ x: 40, y: 746, width: 25, height: 4, color: orange });
-  line("HEATERS & CONTROLS COMPANY", 40, 716, 18, true, rgb(1, 1, 1));
-  line("QUOTATION", 432, 716, 15, true, rgb(1, 1, 1));
+  let headerTextX = 40;
+  try {
+    const logoBytes = await readFile(
+      join(process.cwd(), "public", "images", "hcc-logo.jpg"),
+    );
+    const logoImage = await doc.embedJpg(logoBytes);
+    const boxSize = 68;
+    const pad = 4;
+    const inner = boxSize - pad * 2;
+    const scale = Math.min(inner / logoImage.width, inner / logoImage.height);
+    const drawW = logoImage.width * scale;
+    const drawH = logoImage.height * scale;
+    const boxX = 40;
+    const boxY = 702;
+    page.drawRectangle({
+      x: boxX,
+      y: boxY,
+      width: boxSize,
+      height: boxSize,
+      color: rgb(1, 1, 1),
+    });
+    page.drawImage(logoImage, {
+      x: boxX + (boxSize - drawW) / 2,
+      y: boxY + (boxSize - drawH) / 2,
+      width: drawW,
+      height: drawH,
+    });
+    headerTextX = boxX + boxSize + 14;
+  } catch {
+    page.drawRectangle({ x: 40, y: 746, width: 25, height: 4, color: orange });
+  }
+  line("HEATERS & CONTROLS COMPANY", headerTextX, 728, 17, true, rgb(1, 1, 1));
+  line("EST. 1984", headerTextX, 711, 9, true, rgb(0.88, 0.85, 0.72));
+  line("QUOTATION", 458, 728, 15, true, rgb(1, 1, 1));
   line(quoteNo(q), 40, 624, 31, true);
   line("Issued " + q.approved.slice(0, 10), 410, 630);
   line("PREPARED FOR", 40, 571, 9, true, muted);

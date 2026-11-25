@@ -37,7 +37,6 @@ import {
   Search,
   Sparkles,
   Square,
-  Waves,
 } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import {
@@ -101,8 +100,8 @@ function useChatSession() {
 
 function HeatMark({ small = false }: { small?: boolean }) {
   return (
-    <span className={"heat-mark" + (small ? " small" : "")} aria-hidden>
-      <Waves />
+    <span className={"heat-mark" + (small ? " small" : "")} aria-hidden="true">
+      <img src="/images/hcc-logo.jpg" alt="" />
     </span>
   );
 }

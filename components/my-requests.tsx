@@ -9,7 +9,6 @@ import {
   FileText,
   LogOut,
   Plus,
-  Waves,
 } from "lucide-react";
 import type {
   CustomerSafeRequestDetail,
@@ -20,6 +19,7 @@ import {
   signOutAllApi,
   type ClientAuthUser,
 } from "@/lib/customer-client";
+import { BrandMark } from "./shared/quote-ui";
 import { Button } from "./ui/button";
 
 function formatShortDate(iso: string): string {
@@ -71,9 +71,7 @@ function CustomerAccountHeader({
   return (
     <header className="appbar">
       <Link href="/" className="brand" style={{ textDecoration: "none" }}>
-        <span className="brandmark">
-          <Waves aria-hidden />
-        </span>
+        <BrandMark header />
         <span>
           Heaters &amp; Controls Co.<small>My requests</small>
         </span>
