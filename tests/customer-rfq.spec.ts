@@ -194,10 +194,10 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
       ).toContainText("3 units", { timeout: 10000 });
 
       await page.getByLabel("Contact name *").fill("Jordan Taylor");
-      await page.getByLabel("Reply email *").fill("jordan@northline.example");
-      await page.getByLabel("Company (optional)").fill("Northline Molding");
+      await page.getByLabel("Reply email *").fill("jordan@northline-plastics.example");
+      await page.getByLabel("Company (optional)").fill("Northline Plastics");
       await page.getByLabel("Company (optional)").blur();
-      await expect(sidebar).toContainText("jordan@northline.example");
+      await expect(sidebar).toContainText("jordan@northline-plastics.example");
       await page.waitForTimeout(250);
 
       // Refresh page -> confirm corrections (qty 3, contact, uncertain 240 V, 6 in, photo) persist!
@@ -242,7 +242,7 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
         "3 units",
       );
       await expect(
-        page.locator('[data-review-email="jordan@northline.example"]'),
+        page.locator('[data-review-email="jordan@northline-plastics.example"]'),
       ).toBeVisible();
       await expect(page.locator('[data-review-unresolved="true"]')).toContainText(
         "240 V",
@@ -263,7 +263,7 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
       const receiptHero = page.locator(".rfq-receipt-hero");
       await expect(receiptHero).toBeVisible({ timeout: 20000 });
       await expect(receiptHero).toContainText("Quote request received");
-      await expect(receiptHero).toContainText("jordan@northline.example");
+      await expect(receiptHero).toContainText("jordan@northline-plastics.example");
       const reference = await receiptHero.getAttribute("data-receipt-reference");
       expect(reference).toMatch(/^Q-\d{4}$/);
 
@@ -290,7 +290,7 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
       // Verify owner's Quote queue has EXACTLY ONE Web quote for this submission.
       const desk: Workspace = await (await request.get("/api/desk")).json();
       const matchingQuotes = desk.quotes.filter(
-        (q) => q.email === "jordan@northline.example" && q.channel === "Web",
+        (q) => q.email === "jordan@northline-plastics.example" && q.channel === "Web",
       );
       expect(matchingQuotes).toHaveLength(1);
       const handedOff = matchingQuotes[0];
@@ -304,8 +304,12 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
       expect(handedOff.files[0].url).toMatch(/^\/api\/files\//);
       expect(handedOff.evidence).toContain("customer uncertain clue");
       expect(handedOff.evidence).toContain("6 in (customer provided)");
+      expect(handedOff.company).toBe("Northline Plastics");
+      expect(handedOff.contactName).toBe("Jordan Taylor");
+      expect(handedOff.partEvidence?.some((e) => e.kind === "customer_choice" && e.part === "G6A92-L12")).toBe(true);
 
-      // Owner opens Quote queue, inspects photo, drafts clarification to customer's email, and completes pricing!
+      // Owner opens Quote queue, inspects photo, and confirms G6A92-L12 directly
+      // WITHOUT any second clarification or fabricated reply!
       const ownerPage = await ctx.newPage();
       await ownerPage.goto("/");
       await ownerPage
@@ -340,34 +344,56 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
       ).toBeVisible();
       await ownerPage.getByRole("button", { name: "Close dialog" }).click();
 
-      // Owner continues clarification -> reply -> confirm -> cost -> approve -> draft!
-      await ownerPage
-        .getByRole("button", { name: "Draft clarification" })
-        .click();
-      const clarifyDialog = ownerPage.getByRole("dialog", {
-        name: "Clarification draft",
+      // Owner is NOT asked to draft a clarification — customer's 6-inch choice
+      // is immediately eligible for review and direct confirmation!
+      const ownerChat = ownerPage.getByRole("region", {
+        name: "Quote conversation",
       });
-      await expect(clarifyDialog).toContainText("jordan@northline.example");
-      await clarifyDialog
-        .getByRole("button", { name: "Save clarification draft" })
-        .click();
       await expect(
-        ownerPage.getByRole("dialog", { name: "Prepared email" }),
-      ).toContainText("jordan@northline.example");
-      await ownerPage.getByRole("button", { name: "Close dialog" }).click();
+        ownerChat.getByRole("button", { name: "Draft clarification", exact: true }),
+      ).toHaveCount(0);
+      await expect(
+        ownerChat.getByRole("button", {
+          name: "Review the customer’s choice",
+          exact: true,
+        }),
+      ).toBeVisible();
 
-      await ownerPage
-        .getByRole("button", { name: "Check customer reply" })
+      // Confirm G6A92-L12 directly via Review matching parts (no clarification, no synthetic reply).
+      await ownerChat
+        .getByRole("button", { name: "Review matching parts", exact: true })
         .click();
-      await ownerPage
-        .getByLabel("Customer’s reply")
-        .fill("Confirmed, it is the 6-inch heater.");
-      await ownerPage.getByRole("button", { name: "Record reply" }).click();
-      await ownerPage
-        .getByRole("button", { name: "Confirm G6A92-L12" })
-        .click();
+      const reviewDialog = ownerPage.getByRole("dialog", {
+        name: "Review product matches",
+      });
+      await expect(
+        reviewDialog.locator('[data-customer-selection="true"]'),
+      ).toContainText("G6A92-L12");
+      await expect(
+        reviewDialog.getByRole("button", { name: "Confirm G4A87-L12" }),
+      ).toBeDisabled();
+      await expect(
+        reviewDialog.getByRole("button", { name: "Confirm G6A92-L12" }),
+      ).toBeEnabled();
+      await reviewDialog.getByRole("button", { name: "Confirm G6A92-L12" }).click();
+
       await expect(ownerPage.locator(".lineitem")).toContainText("G6A92-L12");
       await expect(ownerPage.locator(".lineitem")).toContainText("Qty 3");
+      await expect(ownerPage.locator(".lineitem")).toContainText("Unit price —");
+
+      // Verify server state: G6A92-L12 confirmed with Qty 3, blank price, zero clarification/replies.
+      const deskAfterConfirm: Workspace = await (
+        await request.get("/api/desk")
+      ).json();
+      const confirmedQuote = deskAfterConfirm.quotes.find(
+        (q) => q.id === handedOff.id,
+      )!;
+      expect(confirmedQuote.confirmed?.part).toBe("G6A92-L12");
+      expect(confirmedQuote.quantity).toBe(3);
+      expect(confirmedQuote.costCents).toBeNull();
+      expect(confirmedQuote.priceCents).toBeNull();
+      expect(confirmedQuote.clarification).toBeNull();
+      expect(confirmedQuote.replies).toHaveLength(0);
 
       await ownerPage
         .getByRole("button", { name: "Confirm current cost" })
@@ -480,6 +506,20 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
       expect(created!.evidence).toContain("Customer confirmed from OCR");
       expect(created!.evidence).toContain("OCR suggested (not confirmed");
       expect(created!.evidence).toContain("Unknown (customer not sure");
+
+      // Genuinely ambiguous ("I'm not sure") + pending unconfirmed OCR must stay
+      // pending on the owner side — neither part can be confirmed.
+      for (const match of ["catalog-G4A87-L12", "catalog-G6A92-L12"]) {
+        const denied = await request.post("/api/desk", {
+          data: {
+            id: created!.id,
+            rev: created!.rev,
+            action: "confirm",
+            match,
+          },
+        });
+        expect(denied.status()).toBe(409);
+      }
     } finally {
       await ctx.close();
     }
@@ -640,6 +680,9 @@ test.describe("Customer Request-for-Quote (/request-quote) end-to-end", () => {
 
         await pageA.locator("#customer-rfq-input").fill(WATLOW_PROMPT);
         await pageA.getByRole("button", { name: "Send message" }).click();
+        await expect(
+          pageA.locator('[data-role="assistant-turn"]').first(),
+        ).toBeVisible({ timeout: 30000 });
         await waitForCustomerChatIdle(pageA, 30000);
 
         const draftState = await pageA.evaluate(async () => {

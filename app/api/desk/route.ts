@@ -235,12 +235,91 @@ export async function POST(req: Request) {
             });
           break;
         }
+        case "resolve-evidence": {
+          if (q.confirmed)
+            throw new Problem("This part is already confirmed.", 409);
+          const resolution = z
+            .enum(["dismiss_ocr", "customer_correction"])
+            .parse(b.resolution);
+          const now = new Date().toISOString();
+          if (resolution === "dismiss_ocr") {
+            const evidenceId =
+              typeof b.evidenceId === "string" && b.evidenceId.trim()
+                ? b.evidenceId.trim()
+                : undefined;
+            const fileName =
+              typeof b.fileName === "string" && b.fileName.trim()
+                ? b.fileName.trim()
+                : undefined;
+            const reason =
+              typeof b.note === "string" && b.note.trim()
+                ? b.note.trim().slice(0, 400)
+                : "Owner inspected original and dismissed misread OCR suggestion";
+            if (!evidenceId && !fileName) {
+              throw new Problem("Specify the OCR suggestion to dismiss.");
+            }
+            const items = q.partEvidence ?? [];
+            let matchedCount = 0;
+            q.partEvidence = items.map((item) => {
+              if (item.kind !== "pending_ocr_suggestion" || item.resolution) {
+                return item;
+              }
+              const hit =
+                (evidenceId && item.id === evidenceId) ||
+                (!evidenceId && fileName && item.fileName === fileName);
+              if (!hit) return item;
+              matchedCount += 1;
+              return {
+                ...item,
+                resolution: {
+                  status: "dismissed" as const,
+                  reason,
+                  resolvedAt: now,
+                },
+              };
+            });
+            if (matchedCount === 0) {
+              throw new Problem(
+                "That OCR suggestion was already resolved or not found.",
+                409,
+              );
+            }
+          } else {
+            const text = z.string().trim().min(1).max(16000).parse(b.text);
+            q.replies.push({
+              id: randomUUID(),
+              text,
+            });
+            // Re-evaluate with the newly recorded customer correction; if it
+            // explicitly resolves a single part, mark pending OCR suggestions as superseded.
+            const updatedDecision = confirmationDecision(q, matches);
+            if (updatedDecision.resolvedPart && !updatedDecision.conflict) {
+              q.partEvidence = (q.partEvidence ?? []).map((item) =>
+                item.kind === "pending_ocr_suggestion" && !item.resolution
+                  ? {
+                      ...item,
+                      resolution: {
+                        status: "superseded" as const,
+                        reason: "Superseded by recorded customer correction",
+                        resolvedAt: now,
+                      },
+                    }
+                  : item,
+              );
+            }
+          }
+          break;
+        }
         case "confirm": {
           if (q.confirmed) throw new Problem("Part already confirmed.", 409);
           if (q.clarification && !q.replies.length)
             throw new Problem("Record the customer’s reply first.", 409);
           const decision = confirmationDecision(q, matches);
-          if (decision.needsClarification || !decision.eligibleMatchIds.length)
+          if (
+            decision.conflict ||
+            decision.needsClarification ||
+            !decision.eligibleMatchIds.length
+          )
             throw new Problem(
               decision.reason ||
                 "Resolve the ambiguous match with the customer first.",

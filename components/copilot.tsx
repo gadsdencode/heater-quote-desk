@@ -43,6 +43,8 @@ import { useReducedMotion } from "motion/react";
 import {
   confirmationDecision,
   money,
+  quoteMeasurementLines,
+  resolveQuoteAccount,
   stateName,
   type Match,
   type Quote,
@@ -706,11 +708,18 @@ function ReviewPart({
     );
   }
 
-  if (!m || decision.needsClarification || !decision.eligibleMatchIds.length) {
+  if (
+    !m ||
+    decision.conflict ||
+    decision.needsClarification ||
+    !decision.eligibleMatchIds.length
+  ) {
     return (
       <div className="inline-card review-card" data-approval-state="stale">
         <p className="review-note stale">
-          Clarify which part the customer needs before confirming a match.
+          {decision.conflict
+            ? decision.conflict.summary
+            : "Clarify which part the customer needs before confirming a match."}
         </p>
       </div>
     );
@@ -755,6 +764,13 @@ function ReviewPart({
         </span>
       </div>
       {m.specs && <span className="review-specs">{m.specs}</span>}
+      {decision.resolvedOrigin === "customer_selection" &&
+        decision.resolvedWording && (
+          <span className="review-specs">
+            Customer selection: {decision.resolvedWording}
+            {decision.resolvedSource ? ` (${decision.resolvedSource})` : ""}
+          </span>
+        )}
       <div className="review-meta">
         <a href={m.url} target="_blank" rel="noreferrer">
           {isCatalog ? <BookOpen size={13} /> : <FileText size={13} />}
@@ -778,6 +794,7 @@ function ReviewPart({
               const freshDecision = confirmationDecision(q, matches);
               if (
                 q.confirmed ||
+                freshDecision.conflict ||
                 freshDecision.needsClarification ||
                 !freshDecision.eligibleMatchIds.includes(m.id)
               ) {
@@ -858,10 +875,20 @@ function emptyHeadline(q: Quote, matches: Match[]) {
       ? q.confirmed.part + " confirmed — current cost needed."
       : q.confirmed.part + " priced — ready for owner review.";
   }
+  if (decision.conflict) {
+    return "Conflicting evidence — resolve before confirming.";
+  }
   if (
-    q.replies.length > 0 &&
     !decision.needsClarification &&
-    decision.resolvedPart
+    decision.resolvedPart &&
+    decision.resolvedOrigin === "customer_selection"
+  ) {
+    return "Customer selected " + decision.resolvedPart + ".";
+  }
+  if (
+    !decision.needsClarification &&
+    decision.resolvedPart &&
+    decision.resolvedOrigin === "customer_reply"
   ) {
     return "Customer reply points to " + decision.resolvedPart + ".";
   }
@@ -888,10 +915,14 @@ function emptySummary(q: Quote, matches: Match[]) {
       ? "Verify today’s supplier cost to calculate a suggested selling price."
       : "Review the suggested unit price, adjust if needed, and approve the quote.";
   }
+  if (decision.conflict) {
+    return decision.conflict.summary;
+  }
   if (
-    q.replies.length > 0 &&
     !decision.needsClarification &&
-    decision.eligibleMatchIds.length > 0
+    decision.eligibleMatchIds.length > 0 &&
+    (decision.resolvedOrigin === "customer_selection" ||
+      decision.resolvedOrigin === "customer_reply")
   ) {
     return "Review the customer’s choice with its source before adding a quote line.";
   }
@@ -1223,7 +1254,11 @@ function Transcript({
               <button
                 type="submit"
                 className="send-control"
-                disabled={!draft.trim() || (!historyError && !onSubmitMessage)}
+                disabled={
+                  !draft.trim() ||
+                  Boolean(isConnecting) ||
+                  (!historyError && !onSubmitMessage)
+                }
                 title="Send message"
                 aria-label="Send message"
               >
@@ -1291,21 +1326,29 @@ function Agent({
     [q, matches],
   );
   const unresolved =
+    Boolean(decision.conflict) ||
     decision.needsClarification ||
     (q.replies.length > 0 && !decision.eligibleMatchIds.length);
   const awaitingCustomerReply = Boolean(
-    !q.confirmed && q.clarification && (!q.replies.length || unresolved),
-  );
-  const replyNamesOnePart =
-    q.replies.length > 0 &&
     !q.confirmed &&
+      !decision.conflict &&
+      q.clarification &&
+      (!q.replies.length || unresolved),
+  );
+  const hasEligibleCustomerChoice =
+    !q.confirmed &&
+    !decision.conflict &&
     !decision.needsClarification &&
-    decision.eligibleMatchIds.length > 0;
+    decision.eligibleMatchIds.length > 0 &&
+    (decision.resolvedOrigin === "customer_selection" ||
+      decision.resolvedOrigin === "customer_reply");
   const hasMatches = matches.length > 0;
+  const account = useMemo(() => resolveQuoteAccount(q), [q]);
+  const measurements = useMemo(() => quoteMeasurementLines(q), [q]);
 
   const suggestions = useMemo(
     () => [
-      ...(replyNamesOnePart
+      ...(hasEligibleCustomerChoice
         ? [
             {
               title: "Review the customer’s choice",
@@ -1332,7 +1375,7 @@ function Agent({
           : "What information is still needed before I can confirm the part and quote this?",
       },
     ],
-    [replyNamesOnePart, hasMatches, matches.length, q.confirmed],
+    [hasEligibleCustomerChoice, hasMatches, matches.length, q.confirmed],
   );
 
   const visibleContextControls = useMemo(
@@ -1358,12 +1401,19 @@ function Agent({
         ? `${q.confirmed.part} (Qty ${q.quantity}) is confirmed and unit price is blank. Point the owner to "${nextLabel}".`
         : `${q.confirmed.part} has a suggested unit price. Point the owner to "${nextLabel}".`;
     }
-    if (replyNamesOnePart && decision.resolvedPart) {
+    if (decision.conflict) {
+      return `${decision.conflict.summary} Point the owner to "${nextLabel}" so they can inspect the original document, dismiss the misread OCR reading, or record a customer correction.`;
+    }
+    if (hasEligibleCustomerChoice && decision.resolvedPart) {
       const resolvedMatch = matches.find(
         (m) => m.part === decision.resolvedPart,
       );
       const sourceText = resolvedMatch ? ` (${resolvedMatch.source})` : "";
-      return `The customer's reply points to ${decision.resolvedPart}${sourceText}. Point the owner to "Review the customer’s choice" or "${nextLabel}" to confirm this part (confirming adds Qty ${q.quantity} and leaves the selling price blank until current cost is confirmed).`;
+      const originPhrase =
+        decision.resolvedOrigin === "customer_selection"
+          ? `The customer explicitly selected ${decision.resolvedPart}${sourceText} during Web intake`
+          : `The customer's reply points to ${decision.resolvedPart}${sourceText}`;
+      return `${originPhrase}. Point the owner to "Review the customer’s choice" or "${nextLabel}" to confirm this part (confirming adds Qty ${q.quantity} and leaves the selling price blank until current cost is confirmed).`;
     }
     if (awaitingCustomerReply) {
       return q.replies.length > 0
@@ -1382,8 +1432,10 @@ function Agent({
     q.quantity,
     q.replies.length,
     nextLabel,
-    replyNamesOnePart,
+    hasEligibleCustomerChoice,
+    decision.conflict,
     decision.resolvedPart,
+    decision.resolvedOrigin,
     decision.needsClarification,
     matches,
     awaitingCustomerReply,
@@ -1393,8 +1445,11 @@ function Agent({
     () => ({
       quoteId: q.id,
       customer: q.customer,
+      company: account.company,
+      contactName: account.contactName,
       request: q.notes,
       reviewedIntakeDetails: q.evidence ?? null,
+      measurements,
       quantity: q.quantity,
       state: stateName(q),
       primaryNextStepButton: nextLabel,
@@ -1413,6 +1468,11 @@ function Agent({
       candidates: matches,
       needsClarification: decision.needsClarification,
       resolvedPart: decision.resolvedPart,
+      resolvedOrigin: decision.resolvedOrigin,
+      resolvedWording: decision.resolvedWording,
+      resolvedSource: decision.resolvedSource,
+      conflict: decision.conflict,
+      pendingOcrPartItems: decision.pendingOcrPartItems,
       eligibleMatchIds: decision.eligibleMatchIds,
       clarificationDraftControls: {
         editableField: "Reply text",
@@ -1424,6 +1484,8 @@ function Agent({
     }),
     [
       q,
+      account,
+      measurements,
       matches,
       decision,
       awaitingCustomerReply,

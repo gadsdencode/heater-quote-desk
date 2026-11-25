@@ -340,14 +340,22 @@ function summarizeNextStepReply(appCtx) {
     return `${appCtx.confirmed.part} is priced. Use ${nextBtn} when ready.`;
   }
 
+  if (appCtx?.conflict?.summary) {
+    return `${appCtx.conflict.summary} Click ${nextBtn} to inspect the original document and resolve the discrepancy.`;
+  }
+
   if (appCtx?.resolvedPart && !appCtx?.needsClarification) {
     const resolvedCandidate = candidates.find(
       (c) => c.part === appCtx.resolvedPart,
     );
     const ref = resolvedCandidate?.source
-      ? ` from order ${resolvedCandidate.source}`
+      ? ` (${resolvedCandidate.source})`
       : "";
-    return `The customer's reply points to ${appCtx.resolvedPart}${ref}. Click Review the customer’s choice or ${nextBtn} to confirm this part for Qty ${appCtx.quantity} (leaving the selling price blank until current cost is confirmed).`;
+    const lead =
+      appCtx?.resolvedOrigin === "customer_selection"
+        ? `The customer selected ${appCtx.resolvedPart}${ref}`
+        : `The customer's reply points to ${appCtx.resolvedPart}${ref}`;
+    return `${lead}. Click Review the customer’s choice or ${nextBtn} to confirm this part for Qty ${appCtx.quantity} (leaving the selling price blank until current cost is confirmed).`;
   }
 
   const sharedVoltNote =
@@ -657,9 +665,12 @@ const server = createServer(async (req, res) => {
             ? " and length marked for our team to verify"
             : ` and ${currentDraft.lengthValue.value} length`
           : "";
+        const diaNote = currentDraft.diameterValue?.value
+          ? `, ${currentDraft.diameterValue.value} diameter`
+          : "";
         emitCustomer({
           role: "assistant",
-          content: `Your request currently has quantity ${liveQty}${voltNote}${lenNote}. Our team will check any earlier order reference and verify final part fit after you submit. Open Review & submit when you’re ready to click Submit quote request.`,
+          content: `Your request currently has quantity ${liveQty}${voltNote}${lenNote}${diaNote}. Our team will check any earlier order reference and verify final part fit after you submit. Open Review & submit when you’re ready to click Submit quote request.`,
         });
         emitCustomer({}, "stop");
       } else {

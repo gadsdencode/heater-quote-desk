@@ -19,6 +19,7 @@ import {
   type CustomerDraft,
   type PublicCatalogLookupResult,
 } from "@/lib/customer-rfq";
+import { formatMeasurement } from "@/lib/domain";
 import { extractCustomerUploads } from "@/lib/customer-extract";
 import { checkPublicRateLimit, clientIpFromRequest } from "@/lib/rate-limit";
 import {
@@ -70,10 +71,11 @@ const CUSTOMER_AGENT_PROMPT = [
   "- When the customer asks to attach a photo/PDF, edit a form section, or review their request, call open_intake_control with the appropriate target.",
 ].join("\n");
 
-async function extractThreadId(request: Request): Promise<string | null> {
-  if (request.method !== "POST") return null;
+const parsedThreadIds = new WeakMap<Request, string | null>();
+
+function threadIdFromBodyText(raw: string): string | null {
   try {
-    const body = (await request.clone().json()) as Record<string, unknown>;
+    const body = JSON.parse(raw) as Record<string, unknown>;
     if (typeof body?.threadId === "string" && body.threadId.trim()) {
       return body.threadId.trim();
     }
@@ -85,6 +87,21 @@ async function extractThreadId(request: Request): Promise<string | null> {
     // Non-JSON or empty body
   }
   return null;
+}
+
+async function extractThreadId(request: Request): Promise<string | null> {
+  if (parsedThreadIds.has(request)) {
+    return parsedThreadIds.get(request) ?? null;
+  }
+  if (request.method !== "POST") return null;
+  try {
+    const text = await request.clone().text();
+    const id = threadIdFromBodyText(text);
+    parsedThreadIds.set(request, id);
+    return id;
+  } catch {
+    return null;
+  }
 }
 
 function createPublicCatalogTool() {
@@ -200,10 +217,22 @@ function buildLiveDraftPromptSection(draft: CustomerDraft | null): string {
     alreadyProvided.push(`Wattage: ${safe.wattage.value} (${safe.wattage.provenance})`);
   }
   if (safe.lengthValue) {
-    alreadyProvided.push(`Length: ${safe.lengthValue.value} (${safe.lengthValue.provenance})`);
+    const formattedLen = formatMeasurement(safe.lengthValue, {
+      fallbackUnit:
+        safe.lengthValue.unit === undefined ? safe.dimensionsUnit : null,
+    });
+    alreadyProvided.push(
+      `Length: ${formattedLen} (${safe.lengthValue.provenance})`,
+    );
   }
   if (safe.diameterValue) {
-    alreadyProvided.push(`Diameter: ${safe.diameterValue.value} (${safe.diameterValue.provenance})`);
+    const formattedDia = formatMeasurement(safe.diameterValue, {
+      fallbackUnit:
+        safe.diameterValue.unit === undefined ? safe.dimensionsUnit : null,
+    });
+    alreadyProvided.push(
+      `Diameter: ${formattedDia} (${safe.diameterValue.provenance})`,
+    );
   }
   if (safe.earlierOrderRef) {
     alreadyProvided.push(`Earlier order reference: ${safe.earlierOrderRef}`);
@@ -337,6 +366,7 @@ async function dispatch(req: Request) {
     publicGuard(req);
     const pathname = new URL(req.url).pathname;
     const isInfo = req.method === "GET" && pathname.endsWith("/info");
+    let forwardReq = req;
 
     if (!isInfo) {
       const session = await requireCustomerSession(req);
@@ -360,8 +390,16 @@ async function dispatch(req: Request) {
           pathname.endsWith("/run") ||
           pathname.endsWith("/stop")
         ) {
+          const rawBody = await req.text();
+          const threadId = threadIdFromBodyText(rawBody);
+          forwardReq = new Request(req.url, {
+            method: req.method,
+            headers: req.headers,
+            body: rawBody,
+          });
+          parsedThreadIds.set(forwardReq, threadId);
+
           await verifyChatStorageReady();
-          const threadId = await extractThreadId(req);
           if (
             !threadId ||
             !uuidSchema.safeParse(threadId).success ||
@@ -383,7 +421,7 @@ async function dispatch(req: Request) {
     }
 
     const handler = getHandler();
-    return await handler(req);
+    return await handler(forwardReq);
   } catch (e) {
     return publicFailure(e);
   }

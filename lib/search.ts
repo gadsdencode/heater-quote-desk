@@ -4,6 +4,8 @@ import {
   catalogSpecs,
   matchesFor,
   money,
+  resolveQuoteAccount,
+  sameAccount,
   type Quote,
   type RecordItem,
 } from "./domain";
@@ -1216,16 +1218,20 @@ export function searchQuoteSources(
   const input = searchQuoteSourcesParamsSchema.parse(rawInput);
   const scope: SearchScope = input.scope ?? "history_first";
   const limit = Math.min(10, Math.max(1, input.limit ?? 6));
-  const criteria = extractCriteria(input, quote.customer);
+  const quoteAccount = resolveQuoteAccount(quote);
+  const accountLabel = quoteAccount.company || quote.customer;
+  const criteria = extractCriteria(
+    input,
+    [quoteAccount.company, quoteAccount.contactName, quote.customer]
+      .filter(Boolean)
+      .join(" "),
+  );
 
-  const normalizedCustomer = normalizeText(quote.customer);
-  // Strictly scoped to active quote's customer and sample/live dataset.
+  // Strictly scoped to active quote's account (company/accountId) and sample/live dataset.
   // Includes BOTH reviewed historical records and approved quote history,
   // and retains every distinct order reference and incomplete record.
   const scopedHistoryRecords = allRecords.filter(
-    (record) =>
-      record.sample === quote.sample &&
-      normalizeText(record.customer) === normalizedCustomer,
+    (record) => record.sample === quote.sample && sameAccount(quote, record),
   );
 
   const shortlist = matchesFor(quote, allRecords);
@@ -1336,10 +1342,10 @@ export function searchQuoteSources(
       scope === "catalog"
         ? "No matching entries found in the Watlow catalog excerpt."
         : scope === "history_only"
-          ? `No matching reviewed orders or approved quotes found for ${quote.customer} in ${dataset} records.`
-          : `No matching ${dataset} records for ${quote.customer} or Watlow catalog entries were found.`;
+          ? `No matching reviewed orders or approved quotes found for ${accountLabel} in ${dataset} records.`
+          : `No matching ${dataset} records for ${accountLabel} or Watlow catalog entries were found.`;
   } else if (fallbackUsed) {
-    note = `No non-conflicting ${dataset} history matched ${quote.customer}; showing Watlow catalog fallback. Verify specifications before confirming.`;
+    note = `No non-conflicting ${dataset} history matched ${accountLabel}; showing Watlow catalog fallback. Verify specifications before confirming.`;
   } else if (scope === "catalog") {
     note =
       "Watlow catalog excerpt results. Verify specifications and current supplier cost before quoting.";
@@ -1356,7 +1362,7 @@ export function searchQuoteSources(
     ok: true,
     status: results.length > 0 ? "matches" : "no_matches",
     quoteId: quote.id,
-    customer: quote.customer,
+    customer: accountLabel,
     dataset,
     scopeRequested: scope,
     searchedSources,
