@@ -2,7 +2,7 @@ import "server-only";
 import type { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { BaseEvent, Message } from "@ag-ui/client";
 import { neon, type NeonQueryFunction } from "@neondatabase/serverless";
 import catalog from "@/data/watlow.json";
@@ -283,9 +283,14 @@ async function pgReady(): Promise<NeonQueryFunction<false, false>> {
           session_id TEXT PRIMARY KEY,
           token_hash TEXT UNIQUE NOT NULL,
           active_draft_id TEXT NOT NULL,
+          bound_user_id TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         )
+      `;
+      await sql`
+        ALTER TABLE customer_sessions
+        ADD COLUMN IF NOT EXISTS bound_user_id TEXT
       `;
       await sql`
         CREATE TABLE IF NOT EXISTS customer_drafts (
@@ -319,6 +324,41 @@ async function pgReady(): Promise<NeonQueryFunction<false, false>> {
       await sql`
         CREATE INDEX IF NOT EXISTS idx_customer_files_session_draft
         ON customer_files (session_id, draft_id)
+      `;
+      await sql`
+        CREATE TABLE IF NOT EXISTS customer_rfq_links (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          quote_id TEXT NOT NULL UNIQUE,
+          draft_id TEXT UNIQUE,
+          reference TEXT NOT NULL,
+          verified_email TEXT NOT NULL,
+          claimed_at TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        )
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS idx_customer_rfq_links_user
+        ON customer_rfq_links (user_id, created_at DESC)
+      `;
+      await sql`
+        CREATE TABLE IF NOT EXISTS rfq_claim_tokens (
+          id TEXT PRIMARY KEY,
+          token_hash TEXT UNIQUE NOT NULL,
+          draft_id TEXT NOT NULL,
+          quote_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          target_email TEXT NOT NULL,
+          purpose TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          consumed_at TEXT,
+          consumed_by_user_id TEXT,
+          created_at TEXT NOT NULL
+        )
+      `;
+      await sql`
+        CREATE INDEX IF NOT EXISTS idx_rfq_claim_tokens_draft
+        ON rfq_claim_tokens (draft_id, target_email)
       `;
       const inserted = await sql`
         INSERT INTO meta (key) VALUES ('seed')
@@ -386,13 +426,26 @@ async function sqliteDb(): Promise<DatabaseSync> {
       "CREATE TABLE IF NOT EXISTS chat_threads (thread_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, agent_id TEXT NOT NULL DEFAULT 'default', messages_json TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
       "CREATE TABLE IF NOT EXISTS chat_runs (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, thread_id TEXT NOT NULL, parent_run_id TEXT, agent_id TEXT NOT NULL DEFAULT 'default', status TEXT NOT NULL, events_json TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE (thread_id, run_id));",
       "CREATE INDEX IF NOT EXISTS idx_chat_runs_thread_seq ON chat_runs (thread_id, seq);",
-      "CREATE TABLE IF NOT EXISTS customer_sessions (session_id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, active_draft_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+      "CREATE TABLE IF NOT EXISTS customer_sessions (session_id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, active_draft_id TEXT NOT NULL, bound_user_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
       "CREATE TABLE IF NOT EXISTS customer_drafts (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'draft', body TEXT NOT NULL, submitted_quote_id TEXT UNIQUE, submitted_reference TEXT, submitted_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
       "CREATE INDEX IF NOT EXISTS idx_customer_drafts_session ON customer_drafts (session_id);",
       "CREATE TABLE IF NOT EXISTS customer_files (file_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, draft_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size_bytes INTEGER NOT NULL, created_at TEXT NOT NULL);",
       "CREATE INDEX IF NOT EXISTS idx_customer_files_session_draft ON customer_files (session_id, draft_id);",
+      "CREATE TABLE IF NOT EXISTS customer_rfq_links (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, quote_id TEXT NOT NULL UNIQUE, draft_id TEXT UNIQUE, reference TEXT NOT NULL, verified_email TEXT NOT NULL, claimed_at TEXT NOT NULL, created_at TEXT NOT NULL);",
+      "CREATE INDEX IF NOT EXISTS idx_customer_rfq_links_user ON customer_rfq_links (user_id, created_at DESC);",
+      "CREATE TABLE IF NOT EXISTS rfq_claim_tokens (id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, draft_id TEXT NOT NULL, quote_id TEXT NOT NULL, session_id TEXT NOT NULL, target_email TEXT NOT NULL, purpose TEXT NOT NULL, expires_at TEXT NOT NULL, consumed_at TEXT, consumed_by_user_id TEXT, created_at TEXT NOT NULL);",
+      "CREATE INDEX IF NOT EXISTS idx_rfq_claim_tokens_draft ON rfq_claim_tokens (draft_id, target_email);",
     ].join(" "),
   );
+  // Safe additive migration for pre-existing local SQLite databases without bound_user_id.
+  try {
+    const cols = d
+      .prepare("PRAGMA table_info(customer_sessions)")
+      .all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === "bound_user_id")) {
+      d.exec("ALTER TABLE customer_sessions ADD COLUMN bound_user_id TEXT;");
+    }
+  } catch {}
   sqliteConnection = d;
   sqliteFilePath = targetFile;
   d.exec("BEGIN IMMEDIATE");
@@ -1342,6 +1395,7 @@ export async function commitChatRun(
 export type StoredCustomerSession = {
   sessionId: string;
   activeDraftId: string;
+  boundUserId: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -1359,7 +1413,7 @@ export async function getCustomerSessionByTokenHash(
     try {
       const sql = await pgReady();
       const rows = await sql`
-        SELECT session_id, active_draft_id, created_at, updated_at
+        SELECT session_id, active_draft_id, bound_user_id, created_at, updated_at
         FROM customer_sessions
         WHERE token_hash = ${tokenHash}
         LIMIT 1
@@ -1368,6 +1422,7 @@ export async function getCustomerSessionByTokenHash(
       return {
         sessionId: String(rows[0].session_id),
         activeDraftId: String(rows[0].active_draft_id),
+        boundUserId: rows[0].bound_user_id ? String(rows[0].bound_user_id) : null,
         createdAt: String(rows[0].created_at),
         updatedAt: String(rows[0].updated_at),
       };
@@ -1379,13 +1434,14 @@ export async function getCustomerSessionByTokenHash(
     const d = await sqliteDb();
     const row = d
       .prepare(
-        "SELECT session_id, active_draft_id, created_at, updated_at FROM customer_sessions WHERE token_hash=? LIMIT 1",
+        "SELECT session_id, active_draft_id, bound_user_id, created_at, updated_at FROM customer_sessions WHERE token_hash=? LIMIT 1",
       )
       .get(tokenHash);
     if (!row) return null;
     return {
       sessionId: String(row.session_id),
       activeDraftId: String(row.active_draft_id),
+      boundUserId: row.bound_user_id ? String(row.bound_user_id) : null,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -1394,7 +1450,10 @@ export async function getCustomerSessionByTokenHash(
   }
 }
 
-export async function createCustomerSession(tokenHash: string): Promise<{
+export async function createCustomerSession(
+  tokenHash: string,
+  boundUserId: string | null = null,
+): Promise<{
   session: StoredCustomerSession;
   draft: CustomerDraft;
 }> {
@@ -1407,8 +1466,8 @@ export async function createCustomerSession(tokenHash: string): Promise<{
     try {
       const sql = await pgReady();
       await sql`
-        INSERT INTO customer_sessions (session_id, token_hash, active_draft_id, created_at, updated_at)
-        VALUES (${sessionId}, ${tokenHash}, ${draftId}, ${now}, ${now})
+        INSERT INTO customer_sessions (session_id, token_hash, active_draft_id, bound_user_id, created_at, updated_at)
+        VALUES (${sessionId}, ${tokenHash}, ${draftId}, ${boundUserId}, ${now}, ${now})
       `;
       await sql`
         INSERT INTO customer_drafts (id, session_id, rev, status, body, created_at, updated_at)
@@ -1418,6 +1477,7 @@ export async function createCustomerSession(tokenHash: string): Promise<{
         session: {
           sessionId,
           activeDraftId: draftId,
+          boundUserId,
           createdAt: now,
           updatedAt: now,
         },
@@ -1432,8 +1492,8 @@ export async function createCustomerSession(tokenHash: string): Promise<{
     d.exec("BEGIN IMMEDIATE");
     try {
       d.prepare(
-        "INSERT INTO customer_sessions (session_id, token_hash, active_draft_id, created_at, updated_at) VALUES (?,?,?,?,?)",
-      ).run(sessionId, tokenHash, draftId, now, now);
+        "INSERT INTO customer_sessions (session_id, token_hash, active_draft_id, bound_user_id, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+      ).run(sessionId, tokenHash, draftId, boundUserId, now, now);
       d.prepare(
         "INSERT INTO customer_drafts (id, session_id, rev, status, body, created_at, updated_at) VALUES (?,?,0,'draft',?,?,?)",
       ).run(draftId, sessionId, JSON.stringify(draft), now, now);
@@ -1446,6 +1506,7 @@ export async function createCustomerSession(tokenHash: string): Promise<{
       session: {
         sessionId,
         activeDraftId: draftId,
+        boundUserId,
         createdAt: now,
         updatedAt: now,
       },
@@ -1456,12 +1517,46 @@ export async function createCustomerSession(tokenHash: string): Promise<{
   }
 }
 
+export async function bindCustomerSessionToUser(
+  sessionId: string,
+  userId: string,
+): Promise<boolean> {
+  const now = new Date().toISOString();
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        UPDATE customer_sessions
+        SET bound_user_id = ${userId}, updated_at = ${now}
+        WHERE session_id = ${sessionId} AND (bound_user_id IS NULL OR bound_user_id = ${userId})
+        RETURNING session_id
+      `;
+      return rows.length === 1;
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  try {
+    const d = await sqliteDb();
+    const res = d
+      .prepare(
+        "UPDATE customer_sessions SET bound_user_id=?, updated_at=? WHERE session_id=? AND (bound_user_id IS NULL OR bound_user_id=?)",
+      )
+      .run(userId, now, sessionId, userId);
+    return res.changes === 1;
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
 export async function startNewCustomerDraft(
   sessionId: string,
+  initialPatch?: CustomerDraftPatch,
 ): Promise<CustomerDraft> {
   const draftId = randomUUID();
-  const draft = createEmptyCustomerDraft(draftId);
-  const now = draft.createdAt;
+  const base = createEmptyCustomerDraft(draftId);
+  const draft = initialPatch ? applyDraftPatch(base, initialPatch) : base;
+  const now = draft.updatedAt;
 
   if (usePostgres()) {
     try {
@@ -2054,11 +2149,18 @@ export type SubmitCustomerDraftResult = {
   draft: CustomerDraft;
   reference: string;
   alreadySubmitted: boolean;
+  linkedRequestId: string | null;
+};
+
+export type VerifiedCustomerIdentity = {
+  userId: string;
+  email: string;
 };
 
 async function performSubmitCustomerDraft(
   draftId: string,
   sessionId: string,
+  verifiedCustomer?: VerifiedCustomerIdentity | null,
 ): Promise<SubmitCustomerDraftResult> {
   const existing = await getCustomerDraft(draftId, sessionId);
   if (!existing) throw new Problem("Request draft not found.", 404);
@@ -2067,10 +2169,15 @@ async function performSubmitCustomerDraft(
     existing.submittedReference &&
     existing.submittedQuoteId
   ) {
+    const existingLink = await getCustomerLinkForQuote(existing.submittedQuoteId);
     return {
       draft: existing,
       reference: existing.submittedReference,
       alreadySubmitted: true,
+      linkedRequestId:
+        existingLink && verifiedCustomer && existingLink.userId === verifiedCustomer.userId
+          ? existingLink.quoteId
+          : null,
     };
   }
 
@@ -2103,18 +2210,26 @@ async function performSubmitCustomerDraft(
         // Already submitted or currently submitting in another instance — poll briefly for completion.
         for (let i = 0; i < 12; i++) {
           const check = await sql`
-            SELECT status, body, submitted_reference FROM customer_drafts
+            SELECT status, body, submitted_reference, submitted_quote_id FROM customer_drafts
             WHERE id = ${draftId} AND session_id = ${sessionId}
             LIMIT 1
           `;
           if (check.length && String(check[0].status) === "submitted") {
             const committed = JSON.parse(String(check[0].body)) as CustomerDraft;
+            const qId = String(
+              check[0].submitted_quote_id || committed.submittedQuoteId || "",
+            );
+            const link = qId ? await getCustomerLinkForQuote(qId) : null;
             return {
               draft: committed,
               reference: String(
                 check[0].submitted_reference || committed.submittedReference || "",
               ),
               alreadySubmitted: true,
+              linkedRequestId:
+                link && verifiedCustomer && link.userId === verifiedCustomer.userId
+                  ? link.quoteId
+                  : null,
             };
           }
           await new Promise((r) => setTimeout(r, 150));
@@ -2153,10 +2268,23 @@ async function performSubmitCustomerDraft(
               updated_at = ${submittedAt}
           WHERE id = ${draftId} AND session_id = ${sessionId}
         `;
+        let linkedRequestId: string | null = null;
+        if (verifiedCustomer) {
+          await linkQuoteToCustomerUser({
+            userId: verifiedCustomer.userId,
+            quoteId: createdQuote.id,
+            draftId,
+            reference,
+            verifiedEmail: verifiedCustomer.email,
+          });
+          await bindCustomerSessionToUser(sessionId, verifiedCustomer.userId);
+          linkedRequestId = createdQuote.id;
+        }
         return {
           draft: finalized,
           reference,
           alreadySubmitted: false,
+          linkedRequestId,
         };
       } catch (err) {
         await sql`
@@ -2184,11 +2312,25 @@ async function performSubmitCustomerDraft(
       if (!row) throw new Problem("Request draft not found.", 404);
       if (String(row.status) === "submitted" && row.submitted_reference) {
         const committed = JSON.parse(String(row.body)) as CustomerDraft;
+        const qId = String(row.submitted_quote_id || committed.submittedQuoteId || "");
+        const linkRow = qId
+          ? d
+              .prepare(
+                "SELECT user_id, quote_id FROM customer_rfq_links WHERE quote_id=? LIMIT 1",
+              )
+              .get(qId)
+          : null;
         d.exec("COMMIT");
         return {
           draft: committed,
           reference: String(row.submitted_reference),
           alreadySubmitted: true,
+          linkedRequestId:
+            linkRow &&
+            verifiedCustomer &&
+            String(linkRow.user_id) === verifiedCustomer.userId
+              ? String(linkRow.quote_id)
+              : null,
         };
       }
       const fresh = JSON.parse(String(row.body)) as CustomerDraft;
@@ -2237,11 +2379,34 @@ async function performSubmitCustomerDraft(
         draftId,
         sessionId,
       );
+
+      let linkedRequestId: string | null = null;
+      if (verifiedCustomer) {
+        d.prepare(
+          `INSERT INTO customer_rfq_links (id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at)
+           VALUES (?,?,?,?,?,?,?,?)`,
+        ).run(
+          randomUUID(),
+          verifiedCustomer.userId,
+          createdQuote.id,
+          draftId,
+          reference,
+          verifiedCustomer.email.trim().toLowerCase(),
+          submittedAt,
+          submittedAt,
+        );
+        d.prepare(
+          "UPDATE customer_sessions SET bound_user_id=?, updated_at=? WHERE session_id=? AND (bound_user_id IS NULL OR bound_user_id=?)",
+        ).run(verifiedCustomer.userId, submittedAt, sessionId, verifiedCustomer.userId);
+        linkedRequestId = createdQuote.id;
+      }
+
       d.exec("COMMIT");
       return {
         draft: finalized,
         reference,
         alreadySubmitted: false,
+        linkedRequestId,
       };
     } catch (e) {
       d.exec("ROLLBACK");
@@ -2255,16 +2420,601 @@ async function performSubmitCustomerDraft(
 export async function submitCustomerDraft(
   draftId: string,
   sessionId: string,
+  verifiedCustomer?: VerifiedCustomerIdentity | null,
 ): Promise<SubmitCustomerDraftResult> {
   const lockKey = `${sessionId}:${draftId}`;
   const inFlight = activeSubmitPromises.get(lockKey);
   if (inFlight) return inFlight;
-  const promise = performSubmitCustomerDraft(draftId, sessionId).finally(() => {
+  const promise = performSubmitCustomerDraft(
+    draftId,
+    sessionId,
+    verifiedCustomer,
+  ).finally(() => {
     if (activeSubmitPromises.get(lockKey) === promise) {
       activeSubmitPromises.delete(lockKey);
     }
   });
   activeSubmitPromises.set(lockKey, promise);
   return promise;
+}
+
+// ---------- Durable verified-customer RFQ links & single-use claim tokens ----------
+
+export type CustomerRfqLink = {
+  id: string;
+  userId: string;
+  quoteId: string;
+  draftId: string | null;
+  reference: string;
+  verifiedEmail: string;
+  claimedAt: string;
+  createdAt: string;
+};
+
+export type LinkedRawCustomerRequest = {
+  link: CustomerRfqLink;
+  quote: Quote;
+  draft: CustomerDraft | null;
+};
+
+function hashClaimToken(rawToken: string): string {
+  return createHash("sha256")
+    .update("rfq-claim-v1:" + rawToken.trim(), "utf8")
+    .digest("hex");
+}
+
+function mapLinkRow(row: Record<string, unknown>): CustomerRfqLink {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    quoteId: String(row.quote_id),
+    draftId: row.draft_id ? String(row.draft_id) : null,
+    reference: String(row.reference),
+    verifiedEmail: String(row.verified_email),
+    claimedAt: String(row.claimed_at),
+    createdAt: String(row.created_at),
+  };
+}
+
+export async function ensureStoreReady(): Promise<void> {
+  if (usePostgres()) {
+    await pgReady();
+    return;
+  }
+  await sqliteDb();
+}
+
+export async function getCustomerLinkForQuote(
+  quoteId: string,
+): Promise<CustomerRfqLink | null> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at
+        FROM customer_rfq_links
+        WHERE quote_id = ${quoteId}
+        LIMIT 1
+      `;
+      return rows.length ? mapLinkRow(rows[0] as Record<string, unknown>) : null;
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  const d = await sqliteDb();
+  const row = d
+    .prepare(
+      "SELECT id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at FROM customer_rfq_links WHERE quote_id=? LIMIT 1",
+    )
+    .get(quoteId) as Record<string, unknown> | undefined;
+  return row ? mapLinkRow(row) : null;
+}
+
+export async function getCustomerLinkForDraft(
+  draftId: string,
+): Promise<CustomerRfqLink | null> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at
+        FROM customer_rfq_links
+        WHERE draft_id = ${draftId}
+        LIMIT 1
+      `;
+      return rows.length ? mapLinkRow(rows[0] as Record<string, unknown>) : null;
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+  const d = await sqliteDb();
+  const row = d
+    .prepare(
+      "SELECT id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at FROM customer_rfq_links WHERE draft_id=? LIMIT 1",
+    )
+    .get(draftId) as Record<string, unknown> | undefined;
+  return row ? mapLinkRow(row) : null;
+}
+
+/**
+ * Atomically creates a single durable ownership link between a verified customer user
+ * and a submitted quote. Safe to retry / double-click for the same user; rejects if
+ * another account already owns this quote.
+ */
+export async function linkQuoteToCustomerUser(input: {
+  userId: string;
+  quoteId: string;
+  draftId?: string | null;
+  reference: string;
+  verifiedEmail: string;
+}): Promise<{ link: CustomerRfqLink; alreadyLinked: boolean }> {
+  const id = randomUUID();
+  const now = new Date().toISOString();
+  const normalizedEmail = input.verifiedEmail.trim().toLowerCase();
+  const draftId = input.draftId ?? null;
+
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const inserted = await sql`
+        INSERT INTO customer_rfq_links (id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at)
+        VALUES (${id}, ${input.userId}, ${input.quoteId}, ${draftId}, ${input.reference}, ${normalizedEmail}, ${now}, ${now})
+        ON CONFLICT (quote_id) DO NOTHING
+        RETURNING id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at
+      `;
+      if (inserted.length === 1) {
+        return {
+          link: mapLinkRow(inserted[0] as Record<string, unknown>),
+          alreadyLinked: false,
+        };
+      }
+      const existing = await getCustomerLinkForQuote(input.quoteId);
+      if (!existing) {
+        throw new Problem("Could not save quote request link. Please retry.", 409);
+      }
+      if (existing.userId !== input.userId) {
+        throw new Problem(
+          "This quote request is already saved to another account.",
+          409,
+        );
+      }
+      return { link: existing, alreadyLinked: true };
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+
+  try {
+    const d = await sqliteDb();
+    d.exec("BEGIN IMMEDIATE");
+    try {
+      const existingRow = d
+        .prepare(
+          "SELECT id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at FROM customer_rfq_links WHERE quote_id=? LIMIT 1",
+        )
+        .get(input.quoteId) as Record<string, unknown> | undefined;
+      if (existingRow) {
+        const existing = mapLinkRow(existingRow);
+        d.exec("COMMIT");
+        if (existing.userId !== input.userId) {
+          throw new Problem(
+            "This quote request is already saved to another account.",
+            409,
+          );
+        }
+        return { link: existing, alreadyLinked: true };
+      }
+      d.prepare(
+        `INSERT INTO customer_rfq_links (id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at)
+         VALUES (?,?,?,?,?,?,?,?)`,
+      ).run(
+        id,
+        input.userId,
+        input.quoteId,
+        draftId,
+        input.reference,
+        normalizedEmail,
+        now,
+        now,
+      );
+      d.exec("COMMIT");
+      return {
+        link: {
+          id,
+          userId: input.userId,
+          quoteId: input.quoteId,
+          draftId,
+          reference: input.reference,
+          verifiedEmail: normalizedEmail,
+          claimedAt: now,
+          createdAt: now,
+        },
+        alreadyLinked: false,
+      };
+    } catch (e) {
+      try {
+        d.exec("ROLLBACK");
+      } catch {}
+      throw e;
+    }
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function createRfqClaimToken(input: {
+  draftId: string;
+  quoteId: string;
+  sessionId: string;
+  targetEmail: string;
+  purpose: "signup_verify" | "signin_claim" | "cross_device_claim";
+  ttlMinutes?: number;
+}): Promise<{ rawToken: string; expiresAt: string }> {
+  const rawToken = randomBytes(32).toString("base64url");
+  const tokenHash = hashClaimToken(rawToken);
+  const id = randomUUID();
+  const now = new Date();
+  const expiresAt = new Date(
+    now.getTime() + (input.ttlMinutes ?? 60) * 60 * 1000,
+  ).toISOString();
+  const createdAt = now.toISOString();
+  const targetEmail = input.targetEmail.trim().toLowerCase();
+
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      await sql`
+        INSERT INTO rfq_claim_tokens (id, token_hash, draft_id, quote_id, session_id, target_email, purpose, expires_at, created_at)
+        VALUES (${id}, ${tokenHash}, ${input.draftId}, ${input.quoteId}, ${input.sessionId}, ${targetEmail}, ${input.purpose}, ${expiresAt}, ${createdAt})
+      `;
+      return { rawToken, expiresAt };
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+
+  try {
+    const d = await sqliteDb();
+    d.prepare(
+      `INSERT INTO rfq_claim_tokens (id, token_hash, draft_id, quote_id, session_id, target_email, purpose, expires_at, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+    ).run(
+      id,
+      tokenHash,
+      input.draftId,
+      input.quoteId,
+      input.sessionId,
+      targetEmail,
+      input.purpose,
+      expiresAt,
+      createdAt,
+    );
+    return { rawToken, expiresAt };
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+/**
+ * Atomically consumes a short-lived, single-use claim token tied to a specific guest submission
+ * and links the quote to the verified customer user.
+ * - Reopening the link as the SAME user returns alreadyClaimed=true without duplicating.
+ * - A different email/user or expired token is rejected cleanly.
+ */
+export async function consumeRfqClaimToken(input: {
+  rawToken: string;
+  userId: string;
+  verifiedEmail: string;
+}): Promise<{ link: CustomerRfqLink; alreadyClaimed: boolean }> {
+  const tokenHash = hashClaimToken(input.rawToken);
+  const normalizedEmail = input.verifiedEmail.trim().toLowerCase();
+  const nowIso = new Date().toISOString();
+
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT id, draft_id, quote_id, session_id, target_email, expires_at, consumed_at, consumed_by_user_id
+        FROM rfq_claim_tokens
+        WHERE token_hash = ${tokenHash}
+        LIMIT 1
+      `;
+      if (!rows.length) {
+        throw new Problem("This claim link is invalid or no longer available.", 404);
+      }
+      const row = rows[0];
+      const targetEmail = String(row.target_email).trim().toLowerCase();
+      if (targetEmail !== normalizedEmail) {
+        throw new Problem(
+          "This quote request was submitted with a different email address and cannot be saved to this account.",
+          403,
+        );
+      }
+      const quoteId = String(row.quote_id);
+      const draftId = String(row.draft_id);
+
+      if (row.consumed_at) {
+        if (String(row.consumed_by_user_id || "") === input.userId) {
+          const existing = await getCustomerLinkForQuote(quoteId);
+          if (existing && existing.userId === input.userId) {
+            return { link: existing, alreadyClaimed: true };
+          }
+        }
+        throw new Problem("This claim link has already been used.", 409);
+      }
+
+      if (new Date(String(row.expires_at)).getTime() < Date.now()) {
+        throw new Problem(
+          "This claim link has expired. Sign in from your receipt to save the request.",
+          410,
+        );
+      }
+
+      const quote = await getQuote(quoteId);
+      const reference = quoteNo(quote);
+
+      // Atomic single-use transition
+      const updated = await sql`
+        UPDATE rfq_claim_tokens
+        SET consumed_at = ${nowIso}, consumed_by_user_id = ${input.userId}
+        WHERE id = ${String(row.id)} AND consumed_at IS NULL
+        RETURNING id
+      `;
+      if (updated.length !== 1) {
+        const existing = await getCustomerLinkForQuote(quoteId);
+        if (existing && existing.userId === input.userId) {
+          return { link: existing, alreadyClaimed: true };
+        }
+        throw new Problem("This claim link has already been used.", 409);
+      }
+
+      const linked = await linkQuoteToCustomerUser({
+        userId: input.userId,
+        quoteId,
+        draftId,
+        reference,
+        verifiedEmail: normalizedEmail,
+      });
+      await bindCustomerSessionToUser(String(row.session_id), input.userId).catch(
+        () => {},
+      );
+      return { link: linked.link, alreadyClaimed: linked.alreadyLinked };
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+
+  try {
+    const d = await sqliteDb();
+    d.exec("BEGIN IMMEDIATE");
+    try {
+      const row = d
+        .prepare(
+          `SELECT id, draft_id, quote_id, session_id, target_email, expires_at, consumed_at, consumed_by_user_id
+           FROM rfq_claim_tokens WHERE token_hash=? LIMIT 1`,
+        )
+        .get(tokenHash) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new Problem("This claim link is invalid or no longer available.", 404);
+      }
+      const targetEmail = String(row.target_email).trim().toLowerCase();
+      if (targetEmail !== normalizedEmail) {
+        throw new Problem(
+          "This quote request was submitted with a different email address and cannot be saved to this account.",
+          403,
+        );
+      }
+      const quoteId = String(row.quote_id);
+      const draftId = String(row.draft_id);
+
+      if (row.consumed_at) {
+        if (String(row.consumed_by_user_id || "") === input.userId) {
+          const existingRow = d
+            .prepare(
+              "SELECT id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at FROM customer_rfq_links WHERE quote_id=? LIMIT 1",
+            )
+            .get(quoteId) as Record<string, unknown> | undefined;
+          if (existingRow && String(existingRow.user_id) === input.userId) {
+            d.exec("COMMIT");
+            return { link: mapLinkRow(existingRow), alreadyClaimed: true };
+          }
+        }
+        throw new Problem("This claim link has already been used.", 409);
+      }
+
+      if (new Date(String(row.expires_at)).getTime() < Date.now()) {
+        throw new Problem(
+          "This claim link has expired. Sign in from your receipt to save the request.",
+          410,
+        );
+      }
+
+      const quoteRow = d
+        .prepare("SELECT body FROM quotes WHERE id=? LIMIT 1")
+        .get(quoteId) as Record<string, unknown> | undefined;
+      if (!quoteRow) {
+        throw new Problem("Quote request not found.", 404);
+      }
+      const quote = JSON.parse(String(quoteRow.body)) as Quote;
+      const reference = quoteNo(quote);
+
+      d.prepare(
+        "UPDATE rfq_claim_tokens SET consumed_at=?, consumed_by_user_id=? WHERE id=? AND consumed_at IS NULL",
+      ).run(nowIso, input.userId, String(row.id));
+
+      const existingLinkRow = d
+        .prepare(
+          "SELECT id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at FROM customer_rfq_links WHERE quote_id=? LIMIT 1",
+        )
+        .get(quoteId) as Record<string, unknown> | undefined;
+
+      if (existingLinkRow) {
+        const existing = mapLinkRow(existingLinkRow);
+        if (existing.userId !== input.userId) {
+          throw new Problem(
+            "This quote request is already saved to another account.",
+            409,
+          );
+        }
+        d.exec("COMMIT");
+        return { link: existing, alreadyClaimed: true };
+      }
+
+      const linkId = randomUUID();
+      d.prepare(
+        `INSERT INTO customer_rfq_links (id, user_id, quote_id, draft_id, reference, verified_email, claimed_at, created_at)
+         VALUES (?,?,?,?,?,?,?,?)`,
+      ).run(
+        linkId,
+        input.userId,
+        quoteId,
+        draftId,
+        reference,
+        normalizedEmail,
+        nowIso,
+        nowIso,
+      );
+      d.prepare(
+        "UPDATE customer_sessions SET bound_user_id=?, updated_at=? WHERE session_id=? AND (bound_user_id IS NULL OR bound_user_id=?)",
+      ).run(input.userId, nowIso, String(row.session_id), input.userId);
+      d.exec("COMMIT");
+      return {
+        link: {
+          id: linkId,
+          userId: input.userId,
+          quoteId,
+          draftId,
+          reference,
+          verifiedEmail: normalizedEmail,
+          claimedAt: nowIso,
+          createdAt: nowIso,
+        },
+        alreadyClaimed: false,
+      };
+    } catch (e) {
+      try {
+        d.exec("ROLLBACK");
+      } catch {}
+      throw e;
+    }
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function listCustomerLinkedRawRequests(
+  userId: string,
+): Promise<LinkedRawCustomerRequest[]> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT
+          l.id, l.user_id, l.quote_id, l.draft_id, l.reference, l.verified_email, l.claimed_at, l.created_at,
+          q.body AS quote_body,
+          cd.body AS draft_body
+        FROM customer_rfq_links l
+        JOIN quotes q ON q.id = l.quote_id
+        LEFT JOIN customer_drafts cd ON cd.id = l.draft_id
+        WHERE l.user_id = ${userId}
+        ORDER BY l.created_at DESC
+      `;
+      return rows.map((row) => ({
+        link: mapLinkRow(row as Record<string, unknown>),
+        quote: JSON.parse(String(row.quote_body)) as Quote,
+        draft: row.draft_body
+          ? (JSON.parse(String(row.draft_body)) as CustomerDraft)
+          : null,
+      }));
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+
+  try {
+    const d = await sqliteDb();
+    const rows = d
+      .prepare(
+        `SELECT
+           l.id, l.user_id, l.quote_id, l.draft_id, l.reference, l.verified_email, l.claimed_at, l.created_at,
+           q.body AS quote_body,
+           cd.body AS draft_body
+         FROM customer_rfq_links l
+         JOIN quotes q ON q.id = l.quote_id
+         LEFT JOIN customer_drafts cd ON cd.id = l.draft_id
+         WHERE l.user_id = ?
+         ORDER BY l.created_at DESC`,
+      )
+      .all(userId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      link: mapLinkRow(row),
+      quote: JSON.parse(String(row.quote_body)) as Quote,
+      draft: row.draft_body
+        ? (JSON.parse(String(row.draft_body)) as CustomerDraft)
+        : null,
+    }));
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
+}
+
+export async function getCustomerLinkedRawRequest(
+  userId: string,
+  quoteId: string,
+): Promise<LinkedRawCustomerRequest | null> {
+  if (usePostgres()) {
+    try {
+      const sql = await pgReady();
+      const rows = await sql`
+        SELECT
+          l.id, l.user_id, l.quote_id, l.draft_id, l.reference, l.verified_email, l.claimed_at, l.created_at,
+          q.body AS quote_body,
+          cd.body AS draft_body
+        FROM customer_rfq_links l
+        JOIN quotes q ON q.id = l.quote_id
+        LEFT JOIN customer_drafts cd ON cd.id = l.draft_id
+        WHERE l.user_id = ${userId} AND l.quote_id = ${quoteId}
+        LIMIT 1
+      `;
+      if (!rows.length) return null;
+      const row = rows[0];
+      return {
+        link: mapLinkRow(row as Record<string, unknown>),
+        quote: JSON.parse(String(row.quote_body)) as Quote,
+        draft: row.draft_body
+          ? (JSON.parse(String(row.draft_body)) as CustomerDraft)
+          : null,
+      };
+    } catch (e) {
+      throw asStorageProblem(e);
+    }
+  }
+
+  try {
+    const d = await sqliteDb();
+    const row = d
+      .prepare(
+        `SELECT
+           l.id, l.user_id, l.quote_id, l.draft_id, l.reference, l.verified_email, l.claimed_at, l.created_at,
+           q.body AS quote_body,
+           cd.body AS draft_body
+         FROM customer_rfq_links l
+         JOIN quotes q ON q.id = l.quote_id
+         LEFT JOIN customer_drafts cd ON cd.id = l.draft_id
+         WHERE l.user_id = ? AND l.quote_id = ?
+         LIMIT 1`,
+      )
+      .get(userId, quoteId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      link: mapLinkRow(row),
+      quote: JSON.parse(String(row.quote_body)) as Quote,
+      draft: row.draft_body
+        ? (JSON.parse(String(row.draft_body)) as CustomerDraft)
+        : null,
+    };
+  } catch (e) {
+    throw asStorageProblem(e);
+  }
 }
 

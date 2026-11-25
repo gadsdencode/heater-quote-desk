@@ -1,10 +1,13 @@
 import { test, expect } from "@playwright/test";
 import { join } from "node:path";
+import { signInAsOwner, signInOwnerApi } from "./helpers/auth";
+
 test("review a batch beside each original and save corrected fields", async ({
   page,
   request,
 }) => {
-  await page.goto("/");
+  await signInOwnerApi(request);
+  await signInAsOwner(page);
   await page
     .getByRole("button", { name: "Source library", exact: true })
     .click();

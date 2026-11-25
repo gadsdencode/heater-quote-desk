@@ -1,4 +1,6 @@
+import { getAuthUserFromHeaders } from "@/lib/auth";
 import { publicFailure, publicGuard } from "@/lib/http";
+import { isVerifiedCustomer } from "@/lib/owner-auth";
 import { requireCustomerSession } from "@/lib/customer-session";
 import {
   buildCustomerReceipt,
@@ -12,7 +14,8 @@ export const dynamic = "force-dynamic";
 export async function POST(req: Request) {
   try {
     publicGuard(req);
-    const session = await requireCustomerSession(req);
+    const authUser = await getAuthUserFromHeaders(req.headers);
+    const session = await requireCustomerSession(req, authUser);
     checkPublicRateLimit({
       bucket: "rfq-submit",
       key: session.sessionId,
@@ -25,15 +28,20 @@ export async function POST(req: Request) {
       maxRequests: 60,
       windowMs: 10 * 60 * 1000,
     });
+    const verifiedCustomer = isVerifiedCustomer(authUser)
+      ? { userId: authUser.id, email: authUser.email }
+      : null;
     const result = await submitCustomerDraft(
       session.activeDraftId,
       session.sessionId,
+      verifiedCustomer,
     );
     return Response.json(
       {
         draft: toCustomerSafeDraft(result.draft),
         receipt: buildCustomerReceipt(result.draft),
         alreadySubmitted: result.alreadySubmitted,
+        linkedRequestId: result.linkedRequestId,
       },
       { headers: { "Cache-Control": "private, no-store" } },
     );

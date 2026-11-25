@@ -6,6 +6,7 @@ import {
   startAppProcess,
   type ManagedProcess,
 } from "./helpers/app-process";
+import { getOwnerCookieHeader, signInAsOwner } from "./helpers/auth";
 
 const liveEnabled = process.env.QUOTE_LIVE_AI_TEST === "1";
 
@@ -19,10 +20,12 @@ async function createQuote(
     quantity?: number;
   },
 ): Promise<Quote> {
+  const cookie = await getOwnerCookieHeader(baseUrl);
   const res = await fetch(`${baseUrl}/api/desk`, {
     method: "POST",
     headers: {
       origin: baseUrl,
+      cookie,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -38,7 +41,7 @@ async function createQuote(
 }
 
 async function openQuoteFromQueue(page: Page, baseUrl: string, title: string) {
-  await page.goto(baseUrl);
+  await signInAsOwner(page, { baseUrl });
   await page.getByRole("button", { name: "Quote queue", exact: true }).click();
   await page.getByRole("button", { name: new RegExp(title) }).first().click();
   await expect(

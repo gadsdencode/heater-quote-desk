@@ -1,53 +1,63 @@
-import { headers } from "next/headers";
-import Link from "next/link";
-import { allowedHost } from "@/lib/http";
-import { checkOwnerPageAccess } from "@/lib/owner-auth";
-import { modelLabel, modelServer } from "@/lib/model-server";
-import { quotes, records } from "@/lib/store";
-import { account, outlookConfigured } from "@/lib/outlook";
-import { WorkspaceView } from "@/components/workspace";
-import { OwnerSignInGate } from "@/components/owner-gate";
+import type { Metadata } from "next";
+import { redirect } from "next/navigation";
+import { getServerAuthUser } from "@/lib/auth";
+import { modelServer } from "@/lib/model-server";
+import {
+  isPublicIntakeOnly,
+  isVerifiedCustomer,
+  isVerifiedOwner,
+} from "@/lib/owner-auth";
+import { getCustomerSessionFromServerCookies } from "@/lib/customer-session";
+import { toCustomerSafeDraft } from "@/lib/customer-rfq";
+import { getCustomerLinkForDraft } from "@/lib/store";
+import { CustomerIntake } from "@/components/customer-intake";
 
 export const dynamic = "force-dynamic";
 
+export const metadata: Metadata = {
+  title: "Request a Quote | Heaters & Controls Company",
+  description:
+    "Describe the industrial heater or control you need, attach a photo or spec sheet, and submit your request for quote to Heaters & Controls Company.",
+};
+
 export default async function Home() {
-  const host = (await headers()).get("host") || "";
-  const access = await checkOwnerPageAccess();
-  if (!access.allowed) {
-    if (access.reason === "sign_in_required") {
-      return <OwnerSignInGate />;
-    }
-    return (
-      <main className="shell">
-        <div className="owner-gate-card card">
-          <h1>Customer Quote Portal</h1>
-          <p>This deployment serves customer quote requests only.</p>
-          <p style={{ marginTop: "12px" }}>
-            <Link className="primarylink" href="/request-quote">
-              Request a quote
-            </Link>
-          </p>
-        </div>
-      </main>
-    );
+  const publicOnly = isPublicIntakeOnly();
+  let authUser = null;
+  try {
+    authUser = await getServerAuthUser();
+  } catch {
+    // Allow guest intake to render if auth storage check throws transiently.
   }
 
-  if (!allowedHost(host)) return <main>Open this workspace on localhost.</main>;
-  const [quoteList, recordList, acct] = await Promise.all([
-    quotes(),
-    records(),
-    account(),
-  ]);
+  // Authenticated owners visiting `/` go directly to `/owner` unless owner routes are disabled.
+  if (!publicOnly && isVerifiedOwner(authUser)) {
+    redirect("/owner");
+  }
+
+  let initialDraft = null;
+  let initialLinkedRequestId: string | null = null;
+  try {
+    const existing = await getCustomerSessionFromServerCookies(authUser);
+    if (existing) {
+      initialDraft = toCustomerSafeDraft(existing.draft);
+      if (existing.draft.status === "submitted" && isVerifiedCustomer(authUser)) {
+        const link = await getCustomerLinkForDraft(existing.draft.id);
+        if (link && link.userId === authUser.id) {
+          initialLinkedRequestId = link.quoteId;
+        }
+      }
+    }
+  } catch {
+    // Let client fetch recover cleanly if storage is temporarily unavailable.
+  }
+
   return (
-    <WorkspaceView
-      initial={{
-        quotes: quoteList,
-        records: recordList,
-        ai: Boolean(modelServer()),
-        modelLabel: modelLabel(),
-        outlook: outlookConfigured(),
-        account: Boolean(acct),
-      }}
+    <CustomerIntake
+      initialDraft={initialDraft}
+      initialAiAvailable={Boolean(modelServer())}
+      initialUser={authUser}
+      initialLinkedRequestId={initialLinkedRequestId}
+      publicIntakeOnly={publicOnly}
     />
   );
 }

@@ -19,6 +19,7 @@ import {
   Inbox,
   Layers2,
   Layers3,
+  LogOut,
   Mail,
   MessageSquare,
   Paperclip,
@@ -35,6 +36,7 @@ import { Dialog } from "./dialog";
 import { Intake } from "./intake";
 import { RecordImport } from "./records";
 import { api, readableDate, type Workspace } from "@/lib/client";
+import { signOutAllApi } from "@/lib/customer-client";
 import {
   clarificationText,
   confirmationDecision,
@@ -352,7 +354,14 @@ function Dossier({
   );
 }
 
-export function WorkspaceView({ initial }: { initial: Workspace }) {
+export function WorkspaceView({
+  initial,
+  ownerEmail,
+}: {
+  initial: Workspace;
+  ownerEmail?: string;
+}) {
+  const [signingOut, setSigningOut] = useState(false);
   const [data, setData] = useState(initial),
     [id, setId] = useState(initial.quotes[0].id),
     [tab, setTab] = useState<"Workbench" | "Quote queue" | "Source library">(
@@ -594,6 +603,23 @@ export function WorkspaceView({ initial }: { initial: Workspace }) {
               <ArrowLeftRight size={14} />
               Customer view
             </Link>
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={signingOut}
+            title={ownerEmail ? `Signed in as ${ownerEmail}` : "Sign out"}
+            onClick={async () => {
+              if (signingOut) return;
+              setSigningOut(true);
+              try {
+                await signOutAllApi();
+              } catch {}
+              window.location.assign("/");
+            }}
+          >
+            <LogOut size={14} />
+            {signingOut ? "Signing out…" : "Sign out"}
           </Button>
         </div>
       </header>

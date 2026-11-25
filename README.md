@@ -103,6 +103,45 @@ The right panel also derives next steps directly from quote state, so owner revi
 
 Future iterations can use shared agent state for multi-step catalog research, rich threads for resumable conversations and broader catalog ingestion. Live QuickBooks is deferred.
 
+## Authentication, Accounts & Production Setup
+
+Quote Desk defaults to the **guest-first customer quote portal** at `/` (with `/request-quote` preserved for bookmarks and existing links). The internal owner quoting desk lives at `/owner`. Authenticated owners visiting `/` are redirected directly to `/owner`.
+
+- **Identity provider:** [Better Auth](https://better-auth.com/docs) backed by Neon Postgres (`DATABASE_URL` / `POSTGRES_URL`) in hosted environments and local SQLite (`QUOTE_DATA_DIR/quotes.sqlite`) for offline development and tests.
+- **Role separation:** Public registration always creates a `customer` account (`role` is server-controlled with `input: false`). No email domain rule, role picker, or browser-supplied field can grant owner access.
+- **Owner protection:** `/owner`, `/api/desk`, `/api/copilotkit/*`, `/api/outlook/*`, `/api/files/*`, and `/api/quotes/*/pdf` all enforce the same server-verified owner session rule (no open fallback when credentials are missing). Outlook mailbox authorization (`MS_CLIENT_ID` / `MS_CLIENT_SECRET`, callback `/api/outlook/callback` → `/owner`) remains completely separate from website sign-in.
+- **Public-only deployments (`PUBLIC_INTAKE_ONLY=1`):** Guest quoting and optional customer accounts remain active while `/owner` and all owner APIs return HTTP `403`.
+
+### Migrating from `OWNER_ACCESS_TOKEN`
+
+`OWNER_ACCESS_TOKEN` and `/api/owner-auth` are retired (`/api/owner-auth` returns `410 Gone`). Before rolling out:
+1. Audit any external scripts or curl automations that previously sent `Authorization: Bearer <OWNER_ACCESS_TOKEN>` or `X-Owner-Token` to `/api/desk` or `/api/copilotkit/*` and migrate them to authenticated Better Auth sessions (or server-side scripts against the database).
+2. Remove `OWNER_ACCESS_TOKEN` from Vercel / hosting environment variables after verifying the owner login below.
+
+### Production Setup Sequence
+
+1. **Configure environment variables** (see `.env.example`):
+   - `DATABASE_URL` (or `POSTGRES_URL`) — Neon Postgres connection string.
+   - `BETTER_AUTH_SECRET` — high-entropy secret (`openssl rand -base64 32`).
+   - `BETTER_AUTH_URL` — canonical production origin (e.g., `https://quotes.example.com`). Leave unset on Vercel Preview deployments.
+   - `APP_ORIGIN` — canonical app origin (for Outlook callback `/api/outlook/callback`).
+   - Transactional email: set `EMAIL_FROM` plus either `RESEND_API_KEY` or SMTP settings (`SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`). For local development/tests, set `EMAIL_TEST_MAILBOX_DIR` (or leave email vars unset locally to write JSON emails into `.quote-desk/mailbox`).
+2. **Run database migrations:**
+   ```bash
+   npm run db:migrate
+   ```
+   Creates/updates both Quote Desk tables (`quotes`, `records`, `files`, `drafts`, `chat_threads`, `chat_runs`, `customer_sessions`, `customer_drafts`, `customer_files`, `customer_rfq_links`, `rfq_claim_tokens`) and Better Auth tables (`user`, `session`, `account`, `verification`).
+3. **Provision the verified owner account (server-side only):**
+   ```bash
+   npm run auth:provision-owner -- --email owner@yourcompany.com --name "Owner Name" --password "StrongPasswordHere"
+   ```
+   (Or pass `--promote-existing` to promote an already email-verified account.)
+4. **Verify first sign-in:**
+   - Open `/` → click **Sign in** → enter the provisioned owner email and password → confirm redirect to `/owner`.
+   - Reopen `/` and confirm automatic redirect to `/owner`.
+   - Click **Sign out** and confirm return to the guest customer intake at `/`.
+   - Re-authorize Outlook from `/owner` (**New quote → Outlook inbox → Connect Outlook**) if using Microsoft Graph.
+
 ## Verify
 
 ~~~powershell

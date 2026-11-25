@@ -8,6 +8,11 @@ import {
   searchQuoteSources,
   type SearchQuoteSourcesSuccess,
 } from "../lib/search";
+import { signInAsOwner, signInOwnerApi } from "./helpers/auth";
+
+test.beforeEach(async ({ request }) => {
+  await signInOwnerApi(request);
+});
 
 async function uploadSamplePdf(
   request: APIRequestContext,
@@ -78,7 +83,7 @@ async function createLiveQuote(
 }
 
 async function openQuoteByTitle(page: Page, title: string) {
-  await page.goto("/");
+  await signInAsOwner(page);
   await page.getByRole("button", { name: "Quote queue", exact: true }).click();
   await page.getByRole("button", { name: new RegExp(title) }).first().click();
   await expect(

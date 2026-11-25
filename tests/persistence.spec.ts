@@ -10,6 +10,19 @@ import {
   startFixtureServer,
   type ManagedProcess,
 } from "./helpers/app-process";
+import { getOwnerCookieHeader, signInAsOwner } from "./helpers/auth";
+
+const ownerCookieCache = new Map<string, string>();
+async function ownerCookieFor(baseUrl: string): Promise<string> {
+  const cached = ownerCookieCache.get(baseUrl);
+  if (cached) return cached;
+  const cookie = await getOwnerCookieHeader(baseUrl);
+  ownerCookieCache.set(baseUrl, cookie);
+  return cookie;
+}
+test.afterEach(() => {
+  ownerCookieCache.clear();
+});
 
 type FixtureStats = {
   inferenceCalls: number;
@@ -34,12 +47,14 @@ async function resetStats(fixtureUrl: string): Promise<void> {
 async function apiJson<T>(
   baseUrl: string,
   path: string,
-  init?: RequestInit,
+  init?: RequestInit & { skipAuth?: boolean },
 ): Promise<{ status: number; ok: boolean; body: T }> {
+  const cookie = init?.skipAuth ? "" : await ownerCookieFor(baseUrl);
   const res = await fetch(`${baseUrl}${path}`, {
     ...init,
     headers: {
       origin: baseUrl,
+      ...(cookie ? { cookie } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -76,9 +91,10 @@ async function seedReviewedRecord(
     new Blob([bytes], { type: "application/pdf" }),
     `${fields.reference}.pdf`,
   );
+  const cookie = await ownerCookieFor(baseUrl);
   const uploadRes = await fetch(`${baseUrl}/api/desk`, {
     method: "POST",
-    headers: { origin: baseUrl },
+    headers: { origin: baseUrl, cookie },
     body: form,
   });
   expect(uploadRes.ok).toBe(true);
@@ -129,7 +145,7 @@ async function openQuoteFromQueue(
   matchPattern: string | RegExp,
   expectedHeading?: string,
 ) {
-  await page.goto(baseUrl);
+  await signInAsOwner(page, { baseUrl });
   await page.getByRole("button", { name: "Quote queue", exact: true }).click();
   await page
     .getByRole("button", {
@@ -821,17 +837,19 @@ test.describe("Durable per-quote chat history (fixture)", () => {
       procBrokenHosted = await startAppProcess({
         port: 3193,
         fixtureUrl: fixture.url,
+        provisionOwner: false,
         extraEnv: {
           VERCEL: "1",
           DATABASE_URL: "",
           POSTGRES_URL: "",
         },
-        healthPath: "/api/copilotkit/info",
+        healthPath: "/",
       });
 
       const desk503 = await apiJson<{ error: string }>(
         procBrokenHosted.url,
         "/api/desk",
+        { skipAuth: true },
       );
       expect(desk503.status).toBe(503);
       expect(desk503.body.error).toMatch(/DATABASE_URL|POSTGRES_URL/i);
@@ -841,6 +859,7 @@ test.describe("Durable per-quote chat history (fixture)", () => {
         "/api/copilotkit/agent/default/connect",
         {
           method: "POST",
+          skipAuth: true,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ threadId: quote.id }),
         },
