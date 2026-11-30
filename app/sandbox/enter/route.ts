@@ -3,6 +3,7 @@ import {
   SANDBOX_COOKIE,
   assertSandboxHost,
   assertSandboxIsolated,
+  isHostedSandboxPreview,
   sandboxEnabled,
   sandboxTokenConfigured,
   sandboxTokenOk,
@@ -18,7 +19,7 @@ export async function GET(req: Request) {
     assertSandboxIsolated();
     assertSandboxHost(req.headers.get("host"));
   } catch {
-    return new Response("Sandbox is only available on the local network.", { status: 403 });
+    return new Response("Sandbox is unavailable on this host.", { status: 403 });
   }
   if (!sandboxTokenConfigured()) {
     return new Response("Sandbox access is not configured.", { status: 503 });
@@ -28,14 +29,22 @@ export async function GET(req: Request) {
     return new Response("Sandbox access required.", { status: 401 });
   }
   const host = req.headers.get("host") || new URL(req.url).host;
-  const destination = new URL("/", `http://${host}`);
+  const forwardedProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  const urlProto = new URL(req.url).protocol.replace(/:$/, "").toLowerCase();
+  const proto =
+    forwardedProto === "https" || isHostedSandboxPreview()
+      ? "https"
+      : urlProto || "http";
+  const isHttps = proto === "https";
+  const destination = new URL("/", `${proto}://${host}`);
   const response = NextResponse.redirect(destination);
+  response.headers.set("Cache-Control", "private, no-store");
   response.cookies.set({
     name: SANDBOX_COOKIE,
     value: key,
     httpOnly: true,
     sameSite: "lax",
-    secure: false,
+    secure: isHttps,
     path: "/",
     maxAge: 60 * 60 * 12,
   });

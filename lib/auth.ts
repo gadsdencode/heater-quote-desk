@@ -14,6 +14,10 @@ import {
   sendPasswordResetEmailMessage,
   sendVerificationEmailMessage,
 } from "./email";
+import {
+  isHostedSandboxPreview,
+  sandboxPreviewDatabaseUrl,
+} from "./sandbox/access";
 import { Problem } from "./store";
 
 export type UserRole = "owner" | "customer";
@@ -35,6 +39,9 @@ function isHosted(): boolean {
 }
 
 function postgresUrl(): string {
+  if (isHostedSandboxPreview()) {
+    return sandboxPreviewDatabaseUrl() || "";
+  }
   return process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || "";
 }
 

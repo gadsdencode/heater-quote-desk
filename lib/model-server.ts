@@ -1,7 +1,10 @@
 import "server-only";
+import { isHostedSandboxPreview } from "./sandbox/access";
 import { Problem } from "./store";
 
 export function modelServer() {
+  // Disable live AI calls inside the hosted simulation-only demo preview.
+  if (isHostedSandboxPreview()) return null;
   const address = process.env.QUOTE_LLM_BASE_URL?.trim();
   const model = process.env.QUOTE_MODEL?.trim();
   if (!address || !model) return null;

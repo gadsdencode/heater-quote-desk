@@ -3,13 +3,76 @@ import { SandboxError } from "./errors";
 
 export const SANDBOX_COOKIE = "hcc_sandbox_access";
 
+function normalizePgIdentity(raw: string | undefined): { raw: string; target: string } | null {
+  const value = (raw || "").trim();
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    const host = parsed.hostname.toLowerCase().replace(/-pooler\./, ".");
+    const db = parsed.pathname.replace(/^\/+/, "").toLowerCase();
+    return { raw: value, target: `${host}/${db}` };
+  } catch {
+    return { raw: value, target: value };
+  }
+}
+
+/**
+ * Returns the dedicated Preview-only Postgres URL when hosted preview sandbox
+ * mode is explicitly enabled and verified not to collide with production DB vars.
+ * Fails closed (returns null) in production or when misconfigured.
+ */
+export function sandboxPreviewDatabaseUrl(): string | null {
+  if ((process.env.VERCEL || "").trim() !== "1") return null;
+  if ((process.env.VERCEL_ENV || "").trim() !== "preview") return null;
+  if ((process.env.SANDBOX_MODE || "").trim() !== "1") return null;
+  if ((process.env.SANDBOX_PREVIEW_MODE || "").trim() !== "1") return null;
+
+  const preview = normalizePgIdentity(process.env.SANDBOX_PREVIEW_DATABASE_URL);
+  if (!preview || !/^postgres(?:ql)?:\/\//i.test(preview.raw)) return null;
+
+  const prodCandidates = [
+    normalizePgIdentity(process.env.DATABASE_URL),
+    normalizePgIdentity(process.env.POSTGRES_URL),
+    normalizePgIdentity(process.env.POSTGRES_URL_NON_POOLING),
+    normalizePgIdentity(process.env.DATABASE_URL_UNPOOLED),
+  ].filter((item): item is { raw: string; target: string } => Boolean(item));
+
+  for (const prod of prodCandidates) {
+    if (prod.raw === preview.raw || prod.target === preview.target) {
+      return null;
+    }
+  }
+  return preview.raw;
+}
+
+/**
+ * True ONLY on a Vercel Preview deployment where hosted sandbox preview mode
+ * is explicitly enabled with a dedicated preview-only database and access token.
+ * Always false on Vercel Production and locally.
+ */
+export function isHostedSandboxPreview(): boolean {
+  if ((process.env.VERCEL || "").trim() !== "1") return false;
+  if ((process.env.VERCEL_ENV || "").trim() !== "preview") return false;
+  if ((process.env.SANDBOX_MODE || "").trim() !== "1") return false;
+  if ((process.env.SANDBOX_PREVIEW_MODE || "").trim() !== "1") return false;
+  if (!sandboxTokenConfigured()) return false;
+  if ((process.env.QUOTE_LIVE_AI_TEST || "").trim() === "1") return false;
+  return Boolean(sandboxPreviewDatabaseUrl());
+}
+
 export function sandboxEnabled(): boolean {
+  if ((process.env.VERCEL || "").trim() === "1") {
+    return isHostedSandboxPreview();
+  }
   return process.env.SANDBOX_MODE?.trim() === "1";
 }
 
 export function assertSandboxIsolated(): void {
   if ((process.env.VERCEL || "").trim() === "1") {
-    throw new SandboxError("Not found", 404, "not_found");
+    if (!isHostedSandboxPreview()) {
+      throw new SandboxError("Not found", 404, "not_found");
+    }
+    return;
   }
   const configured = [
     process.env.DATABASE_URL,
@@ -57,6 +120,26 @@ export function assertSandboxHost(hostHeader: string | null): void {
     throw new SandboxError("Request host header is missing.", 400, "host_missing");
   }
   const hostname = host.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+
+  if (isHostedSandboxPreview()) {
+    const prodHost = (process.env.VERCEL_PROJECT_PRODUCTION_URL || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, "")
+      .replace(/\/.*$/, "");
+    if (prodHost && (host === prodHost || hostname === prodHost)) {
+      throw new SandboxError("Not found", 404, "not_found");
+    }
+    if (!hostname.endsWith(".vercel.app")) {
+      throw new SandboxError(
+        "Sandbox preview is only available on its Vercel Preview address.",
+        403,
+        "sandbox_host_rejected",
+      );
+    }
+    return;
+  }
+
   const local =
     hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
   if (!local && !isPrivateHostname(hostname)) {

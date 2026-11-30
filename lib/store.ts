@@ -51,10 +51,28 @@ export const directory = () => {
   return process.env.QUOTE_DATA_DIR || join(process.cwd(), ".quote-desk");
 };
 
-const postgresUrl = () =>
-  process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || "";
+import {
+  isHostedSandboxPreview,
+  sandboxPreviewDatabaseUrl,
+} from "./sandbox/access";
+
+const postgresUrl = () => {
+  if (isHostedSandboxPreview()) {
+    return sandboxPreviewDatabaseUrl() || "";
+  }
+  return process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || "";
+};
 
 export function usePostgres(): boolean {
+  if (isHostedSandboxPreview()) {
+    if (!sandboxPreviewDatabaseUrl()) {
+      throw new Problem(
+        "Hosted preview sandbox database is not configured.",
+        503,
+      );
+    }
+    return true;
+  }
   if (process.env.SANDBOX_MODE?.trim() === "1") {
     if (postgresUrl() || isHosted()) {
       throw new Problem(

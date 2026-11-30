@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import nodemailer from "nodemailer";
+import { isHostedSandboxPreview } from "./sandbox/access";
 
 export class EmailDeliveryError extends Error {
   constructor(
@@ -241,6 +242,12 @@ export async function sendTransactionalEmail(msg: OutgoingEmail): Promise<void> 
   if (tracker) tracker.attempted = true;
 
   try {
+    if (isHostedSandboxPreview()) {
+      throw new EmailDeliveryError(
+        "Outbound email is disabled in this demo preview.",
+      );
+    }
+
     if (process.env.EMAIL_FORCE_FAILURE?.trim() === "1") {
       throw new EmailDeliveryError(
         "Transactional email delivery is temporarily unavailable.",

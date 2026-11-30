@@ -6,6 +6,12 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, request, test, type APIRequestContext, type Page } from "@playwright/test";
 import {
+  assertSandboxHost,
+  isHostedSandboxPreview,
+  sandboxEnabled,
+  sandboxPreviewDatabaseUrl,
+} from "../lib/sandbox/access";
+import {
   signInAsOwner,
   signInOwnerApi,
   TEST_OWNER_EMAIL,
@@ -970,4 +976,109 @@ test("quick tours, one-link customer/owner navigation, accessibility, narrow vie
     await freshOwnerApi.dispose();
     await fresh.stop();
   }
+});
+
+test("hosted sandbox preview fails closed in production and when preview DB is missing or matches production", async () => {
+  const keys = [
+    "VERCEL",
+    "VERCEL_ENV",
+    "VERCEL_PROJECT_PRODUCTION_URL",
+    "SANDBOX_MODE",
+    "SANDBOX_PREVIEW_MODE",
+    "SANDBOX_ACCESS_TOKEN",
+    "DATABASE_URL",
+    "POSTGRES_URL",
+    "SANDBOX_PREVIEW_DATABASE_URL",
+  ] as const;
+  const saved: Record<string, string | undefined> = {};
+  for (const k of keys) saved[k] = process.env[k];
+
+  const withEnv = <T,>(overrides: Partial<Record<(typeof keys)[number], string>>, fn: () => T): T => {
+    for (const k of keys) {
+      if (k in overrides) process.env[k] = overrides[k];
+      else delete process.env[k];
+    }
+    try {
+      return fn();
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
+  };
+
+  // Production must ALWAYS keep sandbox off even if preview flags are set
+  withEnv(
+    {
+      VERCEL: "1",
+      VERCEL_ENV: "production",
+      SANDBOX_MODE: "1",
+      SANDBOX_PREVIEW_MODE: "1",
+      SANDBOX_ACCESS_TOKEN: "test-token-0123456789abcdef",
+      DATABASE_URL: "postgresql://user:pass@prod.neon.tech/neondb",
+      SANDBOX_PREVIEW_DATABASE_URL: "postgresql://user:pass@preview.neon.tech/hcc_demo1_preview",
+    },
+    () => {
+      expect(sandboxEnabled()).toBe(false);
+      expect(isHostedSandboxPreview()).toBe(false);
+      expect(sandboxPreviewDatabaseUrl()).toBeNull();
+    },
+  );
+
+  // Preview without SANDBOX_PREVIEW_DATABASE_URL must fail closed
+  withEnv(
+    {
+      VERCEL: "1",
+      VERCEL_ENV: "preview",
+      SANDBOX_MODE: "1",
+      SANDBOX_PREVIEW_MODE: "1",
+      SANDBOX_ACCESS_TOKEN: "test-token-0123456789abcdef",
+      DATABASE_URL: "postgresql://user:pass@prod.neon.tech/neondb",
+      SANDBOX_PREVIEW_DATABASE_URL: "",
+    },
+    () => {
+      expect(sandboxEnabled()).toBe(false);
+      expect(isHostedSandboxPreview()).toBe(false);
+    },
+  );
+
+  // Preview whose DB collides with DATABASE_URL (even pooled vs unpooled) must fail closed
+  withEnv(
+    {
+      VERCEL: "1",
+      VERCEL_ENV: "preview",
+      SANDBOX_MODE: "1",
+      SANDBOX_PREVIEW_MODE: "1",
+      SANDBOX_ACCESS_TOKEN: "test-token-0123456789abcdef",
+      DATABASE_URL: "postgresql://user:pass@ep-prod-pooler.us-east-1.aws.neon.tech/neondb",
+      SANDBOX_PREVIEW_DATABASE_URL: "postgresql://user:pass@ep-prod.us-east-1.aws.neon.tech/neondb",
+    },
+    () => {
+      expect(sandboxEnabled()).toBe(false);
+      expect(isHostedSandboxPreview()).toBe(false);
+    },
+  );
+
+  // Preview with distinct DB and explicit preview flags enables hosted preview mode and rejects production host
+  withEnv(
+    {
+      VERCEL: "1",
+      VERCEL_ENV: "preview",
+      VERCEL_PROJECT_PRODUCTION_URL: "heater-quote-desk.vercel.app",
+      SANDBOX_MODE: "1",
+      SANDBOX_PREVIEW_MODE: "1",
+      SANDBOX_ACCESS_TOKEN: "test-token-0123456789abcdef",
+      DATABASE_URL: "postgresql://user:pass@ep-prod-pooler.us-east-1.aws.neon.tech/neondb",
+      SANDBOX_PREVIEW_DATABASE_URL: "postgresql://user:pass@ep-preview-pooler.us-east-1.aws.neon.tech/hcc_demo1_preview",
+    },
+    () => {
+      expect(sandboxEnabled()).toBe(true);
+      expect(isHostedSandboxPreview()).toBe(true);
+      expect(sandboxPreviewDatabaseUrl()).toContain("hcc_demo1_preview");
+      expect(() => assertSandboxHost("heater-quote-desk-abc123-kainbridge.vercel.app")).not.toThrow();
+      expect(() => assertSandboxHost("heater-quote-desk.vercel.app")).toThrow();
+      expect(() => assertSandboxHost("example.com")).toThrow();
+    },
+  );
 });
