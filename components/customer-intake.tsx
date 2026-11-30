@@ -32,6 +32,7 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { Button } from "./ui/button";
+import { DemoTourCard, DemoTourTrigger, type DemoTourStep } from "./demo-tour";
 import { Dialog } from "./dialog";
 import { ReceiptAccountOffer } from "./receipt-account-offer";
 import { BrandMark, SuggestionConfirmShell } from "./shared/quote-ui";
@@ -424,6 +425,8 @@ export function CustomerIntake({
   const [enlargedPhoto, setEnlargedPhoto] =
     useState<CustomerAttachment | null>(null);
   const [specsExpanded, setSpecsExpanded] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
+  const [tourStep, setTourStep] = useState(0);
 
   // Local text state for responsive typing synced smoothly to server draft.
   const [qtyText, setQtyText] = useState(String(initialDraft?.quantity ?? 1));
@@ -458,6 +461,8 @@ export function CustomerIntake({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const photoCaptureRef = useRef<HTMLInputElement>(null);
+  const sendPhotoBtnRef = useRef<HTMLButtonElement>(null);
+  const tourTriggerRef = useRef<HTMLButtonElement>(null);
   const itemSectionRef = useRef<HTMLElement>(null);
   const contactSectionRef = useRef<HTMLElement>(null);
   const lengthInputFocusedRef = useRef(false);
@@ -1070,6 +1075,61 @@ export function CustomerIntake({
   }
 
   const receipt = draft.status === "submitted" ? draft.receipt : null;
+  const customerTourId = "customer-demo-tour";
+
+  const closeCustomerTour = () => {
+    setTourOpen(false);
+    requestAnimationFrame(() => {
+      tourTriggerRef.current?.focus({ preventScroll: true });
+    });
+  };
+
+  const customerTourSteps: DemoTourStep[] = [
+    {
+      id: "photo",
+      title: "Not sure which part?",
+      body: "Take a photo of the part or its label. HCC can help identify it.",
+      ...(receipt
+        ? {
+            unavailableNote:
+              "You’re viewing a submitted receipt right now. Tap New request anytime to attach a photo, or continue the tour.",
+          }
+        : {
+            targetHint: "Look for Send a part photo above.",
+            action: {
+              kind: "button",
+              label: "Focus Send a part photo",
+              onClick: () => {
+                sendPhotoBtnRef.current?.focus({ preventScroll: true });
+              },
+            },
+          }),
+    },
+    {
+      id: "browse",
+      title: "Know the part number?",
+      body: "Browse parts and search by part number. If it needs a closer look, request a quote.",
+      targetHint:
+        "Use Browse Parts to search the MPI demo list, or choose Request a quote on held and unlisted parts.",
+      action: {
+        kind: "link",
+        label: "Open Browse Parts",
+        href: "/sandbox",
+      },
+    },
+    {
+      id: "demo-order",
+      title: "Try a demo order.",
+      body: "Review the quote, simulate payment, and save your order reference. No card needed.",
+      targetHint:
+        "Starts with the eligible demo sample PT4625-5M-6/18-MPI in Browse Parts.",
+      action: {
+        kind: "link",
+        label: "Open PT4625-5M-6/18-MPI",
+        href: "/sandbox?q=PT4625-5M-6%2F18-MPI",
+      },
+    },
+  ];
 
   return (
     <div className="app">
@@ -1169,7 +1229,7 @@ export function CustomerIntake({
                 <Button asChild size="sm" variant="outline" className="view-switch">
                   <Link href="/owner">
                     <ArrowLeftRight size={14} />
-                    Owner desk
+                    Owner Desk
                   </Link>
                 </Button>
               ) : (
@@ -1209,19 +1269,38 @@ export function CustomerIntake({
 
       {sandboxActive && (
         <div className="demo-mode-strip" data-demo-mode-banner="true" role="status">
-          <span className="demo-mode-pill">Demo mode</span>
-          <span>
-            Local sandbox only — no real charges, live supplier orders, or outbound email.
-          </span>
+          <div className="demo-mode-copy">
+            <span className="demo-mode-pill">Demo mode</span>
+            <span>
+              Local sandbox only — no real charges, live supplier orders, or outbound email.
+            </span>
+          </div>
+          <DemoTourTrigger
+            label="Quick tour"
+            open={tourOpen}
+            controlsId={customerTourId}
+            triggerRef={tourTriggerRef}
+            tourRole="customer"
+            onToggle={() => {
+              if (tourOpen) {
+                closeCustomerTour();
+              } else {
+                setTourStep(0);
+                setTourOpen(true);
+              }
+            }}
+          />
         </div>
       )}
 
       {!receipt && (
         <div className="part-photo-bar" data-part-photo-bar="true">
           <Button
+            ref={sendPhotoBtnRef}
             type="button"
             size="lg"
             className="send-part-photo-btn"
+            data-tour-highlighted={sandboxActive && tourOpen && tourStep === 0 ? "true" : undefined}
             disabled={busy}
             onClick={openPartPhoto}
           >
@@ -1234,10 +1313,24 @@ export function CustomerIntake({
               size="lg"
               variant="outline"
               className="browse-catalog-bar-btn"
+              data-tour-highlighted={tourOpen && tourStep === 1 ? "true" : undefined}
             >
               <Link href="/sandbox">
                 <ShoppingBag size={17} />
-                Browse MPI demo catalog
+                Browse Parts
+              </Link>
+            </Button>
+          )}
+          {sandboxActive && !publicIntakeOnly && (!user || user.role !== "owner") && (
+            <Button
+              asChild
+              size="lg"
+              variant="outline"
+              className="owner-desk-bar-btn"
+            >
+              <Link href="/owner">
+                <ArrowLeftRight size={16} />
+                Owner Desk
               </Link>
             </Button>
           )}
@@ -1252,6 +1345,21 @@ export function CustomerIntake({
             The photo uploads with this request when the page can reach
             Heaters &amp; Controls.
           </p>
+        </div>
+      )}
+
+      {sandboxActive && tourOpen && (
+        <div className="demo-tour-slot">
+          <DemoTourCard
+            id={customerTourId}
+            roleName="Quick tour"
+            tourRole="customer"
+            open={tourOpen}
+            stepIndex={tourStep}
+            steps={customerTourSteps}
+            onStepChange={setTourStep}
+            onClose={closeCustomerTour}
+          />
         </div>
       )}
 
@@ -1560,7 +1668,7 @@ export function CustomerIntake({
                         <Button asChild variant="outline">
                           <Link href="/sandbox">
                             <ShoppingBag size={15} />
-                            Browse MPI demo catalog
+                            Browse Parts
                           </Link>
                         </Button>
                       )}
@@ -1586,7 +1694,7 @@ export function CustomerIntake({
                           <h3>What can we help you quote?</h3>
                           <p>
                             {sandboxActive
-                              ? "Standing at a machine with an unknown part? Send a photo or enter details below. Looking for a standard MPI part? Browse the MPI demo catalog."
+                              ? "Standing at a machine with an unknown part? Send a photo or enter details below. Looking for a standard MPI part? Open Browse Parts."
                               : "Our quote assistant is temporarily unavailable, so you can enter your details and attach photos or PDFs directly below. Your draft is saved automatically."}
                           </p>
                         </div>

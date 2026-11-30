@@ -137,18 +137,21 @@ function formatShipToOneLine(ship: ShipTo): string {
   return parts.join(" · ");
 }
 
-function buildRfqHandoffHref(params: {
-  sku?: string;
-  qty?: number;
-  desc?: string;
-  reason?: "held" | "custom" | "unknown";
-}): string {
+function buildRfqHandoffHref(
+  params: {
+    sku?: string;
+    qty?: number;
+    desc?: string;
+    reason?: "held" | "custom" | "unknown";
+  },
+  basePath = "/",
+): string {
   const search = new URLSearchParams({ handoff: "sandbox" });
   if (params.sku?.trim()) search.set("sku", params.sku.trim());
   if (params.qty && params.qty >= 1) search.set("qty", String(params.qty));
   if (params.desc?.trim()) search.set("desc", params.desc.trim());
   if (params.reason) search.set("reason", params.reason);
-  return `/?${search.toString()}`;
+  return `${basePath}?${search.toString()}`;
 }
 
 function shipSignature(sku: string, quantity: number, ship: ShipTo): string {
@@ -220,6 +223,20 @@ export function SandboxDesk({
   const [restoringConfirmation, setRestoringConfirmation] = useState(false);
 
   const submitLockRef = useRef(false);
+  const customerHomeHref =
+    initialUser?.emailVerified && initialUser.role === "owner"
+      ? "/request-quote"
+      : "/";
+
+  // Optional search query from tour deep link (?q=PT4625-5M-6/18-MPI) filters catalog safely without starting checkout.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const initialQuery = (params.get("q") || "").trim().slice(0, 120);
+    if (initialQuery) {
+      setSearchQuery(initialQuery);
+    }
+  }, []);
 
   const parsedQuantity = useMemo(() => {
     const n = Number.parseInt(quantityText, 10);
@@ -597,15 +614,15 @@ export function SandboxDesk({
   return (
     <div className="app">
       <header className="appbar">
-        <Link href="/" className="brand" style={{ textDecoration: "none" }}>
+        <Link href={customerHomeHref} className="brand" style={{ textDecoration: "none" }}>
           <BrandMark header />
           <span>
-            Heaters &amp; Controls Co.<small>MPI demo catalog</small>
+            Heaters &amp; Controls Co.<small>Browse Parts</small>
           </span>
         </Link>
 
         <nav aria-label="Customer navigation">
-          <Link href="/" className="appbar-nav-link">
+          <Link href={customerHomeHref} className="appbar-nav-link">
             <MessageSquare size={15} />
             Request a quote
           </Link>
@@ -615,7 +632,7 @@ export function SandboxDesk({
             aria-current="page"
           >
             <ShoppingBag size={15} />
-            MPI demo catalog
+            Browse Parts
           </Link>
         </nav>
 
@@ -626,7 +643,7 @@ export function SandboxDesk({
                 <Button asChild size="sm" variant="outline" className="view-switch">
                   <Link href="/owner">
                     <ArrowLeftRight size={14} />
-                    Owner desk
+                    Owner Desk
                   </Link>
                 </Button>
               ) : (
@@ -649,12 +666,22 @@ export function SandboxDesk({
               </Button>
             </>
           ) : (
-            <Button asChild size="sm" variant="outline" className="signin-header-btn">
-              <Link href="/sign-in">
-                <LogIn size={14} />
-                Sign in
-              </Link>
-            </Button>
+            <>
+              {!publicIntakeOnly && (
+                <Button asChild size="sm" variant="outline" className="view-switch">
+                  <Link href="/owner">
+                    <ArrowLeftRight size={14} />
+                    Owner Desk
+                  </Link>
+                </Button>
+              )}
+              <Button asChild size="sm" variant="outline" className="signin-header-btn">
+                <Link href="/sign-in">
+                  <LogIn size={14} />
+                  Sign in
+                </Link>
+              </Button>
+            </>
           )}
         </div>
       </header>
@@ -827,11 +854,14 @@ export function SandboxDesk({
                   <div className="sandbox-card-actions">
                     <Button asChild>
                       <Link
-                        href={buildRfqHandoffHref({
-                          desc: searchQuery.trim(),
-                          qty: 1,
-                          reason: "unknown",
-                        })}
+                        href={buildRfqHandoffHref(
+                          {
+                            desc: searchQuery.trim(),
+                            qty: 1,
+                            reason: "unknown",
+                          },
+                          customerHomeHref,
+                        )}
                       >
                         Request a quote for “{searchQuery.trim()}”
                       </Link>
@@ -923,12 +953,15 @@ export function SandboxDesk({
                               </label>
                               <Button asChild size="lg" variant="outline" className="sandbox-primary-cta">
                                 <Link
-                                  href={buildRfqHandoffHref({
-                                    sku: item.sku,
-                                    qty: heldQty,
-                                    desc: item.name,
-                                    reason: "held",
-                                  })}
+                                  href={buildRfqHandoffHref(
+                                    {
+                                      sku: item.sku,
+                                      qty: heldQty,
+                                      desc: item.name,
+                                      reason: "held",
+                                    },
+                                    customerHomeHref,
+                                  )}
                                 >
                                   Request a quote
                                 </Link>
@@ -949,7 +982,7 @@ export function SandboxDesk({
                 </p>
                 <div className="sandbox-card-actions">
                   <Button asChild variant="outline">
-                    <Link href="/">Request a quote or send a photo</Link>
+                    <Link href={customerHomeHref}>Request a quote or send a photo</Link>
                   </Button>
                 </div>
               </section>
@@ -1406,10 +1439,10 @@ export function SandboxDesk({
                 <div className="sandbox-card-actions">
                   <Button type="button" size="lg" onClick={returnToCatalog}>
                     <ShoppingBag size={16} />
-                    Back to MPI demo catalog
+                    Back to Browse Parts
                   </Button>
                   <Button asChild variant="outline">
-                    <Link href="/">Request a quote for another part</Link>
+                    <Link href={customerHomeHref}>Request a quote for another part</Link>
                   </Button>
                 </div>
               </div>

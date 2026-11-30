@@ -1018,7 +1018,7 @@ function CustomerTranscript({
                     <Button asChild variant="outline">
                       <Link href="/sandbox">
                         <ShoppingBag size={15} />
-                        Browse MPI demo catalog
+                        Browse Parts
                       </Link>
                     </Button>
                   )}

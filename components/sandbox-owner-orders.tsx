@@ -48,8 +48,10 @@ function formatShipTo(shipTo: Record<string, string>): string {
 
 export function SandboxOwnerOrders({
   initialOrders,
+  onOrdersCountChange,
 }: {
   initialOrders: LocalPurchaseOrder[];
+  onOrdersCountChange?: (count: number) => void;
 }) {
   const [orders, setOrders] = useState<LocalPurchaseOrder[]>(initialOrders);
   const [selectedPoNumber, setSelectedPoNumber] = useState<string | null>(null);
@@ -70,13 +72,14 @@ export function SandboxOwnerOrders({
       const data = (await res.json()) as { orders?: LocalPurchaseOrder[] };
       if (Array.isArray(data.orders)) {
         setOrders(data.orders);
+        onOrdersCountChange?.(data.orders.length);
       }
     } catch {
       setErr("Could not reach the local demo orders store. Please try again.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onOrdersCountChange]);
 
   useEffect(() => {
     void refreshOrders();

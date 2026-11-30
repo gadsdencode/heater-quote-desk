@@ -118,11 +118,15 @@ test("sandbox routes and UI stay off on the normal app", async ({ request: base,
 
   await page.goto("/");
   await expect(page.locator("[data-demo-mode-banner]")).toHaveCount(0);
-  await expect(page.getByRole("link", { name: /Browse MPI demo catalog/i })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: /Browse Parts/i })).toHaveCount(0);
+  await expect(page.locator("[data-tour-trigger]")).toHaveCount(0);
+  await expect(page.locator("[data-demo-tour]")).toHaveCount(0);
 
   await signInAsOwner(page);
   await expect(page.locator("[data-demo-mode-banner]")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Demo orders" })).toHaveCount(0);
+  await expect(page.locator("[data-tour-trigger]")).toHaveCount(0);
+  await expect(page.locator("[data-demo-tour]")).toHaveCount(0);
 });
 
 test("catalog fixture labels PT4625-5M-6/18-MPI as a melt pressure transmitter, not a thermocouple", async () => {
@@ -466,10 +470,13 @@ test("phone 390px end-to-end: entry URL -> HCC home -> catalog -> checkout -> fa
     ).toBeVisible();
     const browseBtn = page
       .locator("[data-part-photo-bar='true']")
-      .getByRole("link", { name: "Browse MPI demo catalog" });
+      .getByRole("link", { name: "Browse Parts" });
     await expect(browseBtn).toBeVisible();
     const browseBox = await browseBtn.boundingBox();
     expect(browseBox && browseBox.height).toBeGreaterThanOrEqual(43);
+    await expect(
+      page.locator("[data-part-photo-bar='true']").getByRole("link", { name: "Owner Desk" }),
+    ).toBeVisible();
     await assertNoHorizontalOverflow(page);
 
     // 2. Customer browses MPI demo catalog (no prefilled item)
@@ -479,7 +486,7 @@ test("phone 390px end-to-end: entry URL -> HCC home -> catalog -> checkout -> fa
     await assertNoHorizontalOverflow(page);
 
     // Check mobile nav tap targets on customer catalog
-    const catalogNavLink = page.getByRole("navigation", { name: "Customer navigation" }).getByRole("link", { name: "MPI demo catalog" });
+    const catalogNavLink = page.getByRole("navigation", { name: "Customer navigation" }).getByRole("link", { name: "Browse Parts" });
     const quoteNavLink = page.getByRole("navigation", { name: "Customer navigation" }).getByRole("link", { name: "Request a quote" });
     expect((await catalogNavLink.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(43);
     expect((await quoteNavLink.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(43);
@@ -573,7 +580,7 @@ test("phone 390px end-to-end: entry URL -> HCC home -> catalog -> checkout -> fa
     expect(await ordersFor(freshQuoteId)).toHaveLength(1);
 
     // Way back to catalog works
-    await page.getByRole("button", { name: "Back to MPI demo catalog" }).click();
+    await page.getByRole("button", { name: "Back to Browse Parts" }).click();
     await expect(page.locator(`[data-sandbox-part="${ELIGIBLE}"]`)).toBeVisible();
 
     // 6. Held item -> existing RFQ handoff carries over SKU & quantity and stays isolated
@@ -706,5 +713,261 @@ test("sandbox:phone launcher refuses unsafe configurations", async () => {
     });
     expect(res.status, c.name).not.toBe(0);
     expect(`${res.stdout}\n${res.stderr}`, c.name).toMatch(c.expected);
+  }
+});
+
+test("quick tours, one-link customer/owner navigation, accessibility, narrow viewport (320px & 390px), and sign-out isolation", async ({
+  browser,
+}) => {
+  test.setTimeout(180000);
+  // Dedicated fresh sandbox server with zero pre-existing orders so Owner tour step 3 empty-state is verified genuinely.
+  const fresh = await startSandboxServer({ port: 3215 });
+  const freshOwnerApi = await request.newContext({
+    extraHTTPHeaders: { "x-sandbox-access": SANDBOX_ACCESS_TOKEN },
+  });
+  await signInOwnerApi(freshOwnerApi, {
+    baseUrl: fresh.url,
+    email: TEST_OWNER_EMAIL,
+    password: TEST_OWNER_PASSWORD,
+  });
+
+  async function freshOrderCount() {
+    const res = await freshOwnerApi.get(`${fresh.url}/api/sandbox/orders`);
+    expect(res.ok()).toBe(true);
+    const body = (await res.json()) as { orders: unknown[] };
+    return body.orders.length;
+  }
+
+  async function assertNoOverlap(a: { x: number; y: number; width: number; height: number } | null, b: { x: number; y: number; width: number; height: number } | null) {
+    expect(a).toBeTruthy();
+    expect(b).toBeTruthy();
+    if (!a || !b) return;
+    const separated =
+      a.y + a.height <= b.y + 1 ||
+      b.y + b.height <= a.y + 1 ||
+      a.x + a.width <= b.x + 1 ||
+      b.x + b.width <= a.x + 1;
+    expect(separated).toBe(true);
+  }
+
+  try {
+    const ctx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+    });
+    try {
+      const page = await ctx.newPage();
+
+      // 1. Fresh browser with one private link -> lands on regular HCC customer home; tours NEVER auto-start
+      await page.goto(`${fresh.url}/sandbox/enter?k=${SANDBOX_ACCESS_TOKEN}`);
+      await page.waitForURL((url) => url.pathname === "/");
+      await expect(page.locator("[data-demo-tour]")).toHaveCount(0);
+
+      const photoBtn = page
+        .locator("[data-part-photo-bar='true']")
+        .getByRole("button", { name: "Send a part photo" });
+      const browseLink = page
+        .locator("[data-part-photo-bar='true']")
+        .getByRole("link", { name: "Browse Parts" });
+      const ownerDeskLink = page
+        .locator("[data-part-photo-bar='true']")
+        .getByRole("link", { name: "Owner Desk" });
+
+      await expect(photoBtn).toBeVisible();
+      await expect(browseLink).toBeVisible();
+      await expect(ownerDeskLink).toBeVisible();
+      await assertNoHorizontalOverflow(page);
+
+      // 2. Confirm tasks work with tours closed: guest tapping Owner Desk goes through sign-in (never grants owner access)
+      await ownerDeskLink.click();
+      await page.waitForURL((url) => url.pathname === "/sign-in");
+      expect(await freshOrderCount()).toBe(0);
+
+      // Sign in as owner -> Owner Desk works with Owner tour closed -> Back to Customer Site -> Sign out protects owner data
+      await page.getByLabel("Email address").fill(TEST_OWNER_EMAIL);
+      await page.getByLabel("Password").fill(TEST_OWNER_PASSWORD);
+      await page.getByRole("button", { name: "Sign in" }).click();
+      await page.waitForURL((url) => url.pathname === "/owner");
+      await expect(page.locator("[data-demo-tour]")).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "Back to Customer Site" })).toBeVisible();
+      await assertNoHorizontalOverflow(page);
+
+      await page.getByRole("link", { name: "Back to Customer Site" }).click();
+      await page.waitForURL((url) => url.pathname === "/request-quote");
+      await expect(photoBtn).toBeVisible();
+      await expect(browseLink).toBeVisible();
+
+      // Return to Owner Desk via visible header control, then Sign out
+      await page.getByRole("link", { name: "Owner Desk" }).first().click();
+      await page.waitForURL((url) => url.pathname === "/owner");
+      await page.getByRole("button", { name: "Sign out" }).click();
+      await page.waitForURL((url) => url.pathname === "/");
+
+      // After sign-out: customer demo stays unlocked, owner routes & APIs are protected again
+      await expect(page.locator("[data-demo-mode-banner]")).toBeVisible();
+      await expect(browseLink).toBeVisible();
+      const unauthOrdersRes = await page.request.get(`${fresh.url}/api/sandbox/orders`);
+      expect(unauthOrdersRes.status()).toBe(401);
+      await page.goto(`${fresh.url}/owner`);
+      await page.waitForURL((url) => url.pathname === "/sign-in");
+      await page.getByRole("link", { name: "Request a quote" }).click();
+      await page.waitForURL((url) => url.pathname === "/");
+
+      // 3. Test Customer Quick tour at 320px (narrower screen) and 390px:
+      //    tap targets, keyboard Escape, focus return, screen-reader region/live announcement, no overlap, replay
+      await page.setViewportSize({ width: 320, height: 668 });
+      const quickTourTrigger = page.locator('[data-tour-trigger="customer"]');
+      await expect(quickTourTrigger).toBeVisible();
+      await expect(quickTourTrigger).toHaveAttribute("aria-expanded", "false");
+      expect((await quickTourTrigger.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(43);
+      await assertNoHorizontalOverflow(page);
+
+      await quickTourTrigger.click();
+      const customerTour = page.locator('[data-demo-tour="customer"]');
+      await expect(customerTour).toBeVisible();
+      await expect(quickTourTrigger).toHaveAttribute("aria-expanded", "true");
+      await expect(customerTour.locator("[data-tour-progress]")).toHaveText("1 of 3");
+      await expect(customerTour).toContainText("Not sure which part?");
+      await expect(customerTour).toContainText(
+        "Take a photo of the part or its label. HCC can help identify it.",
+      );
+      await expect(customerTour.locator('[aria-live="polite"]')).toContainText("step 1 of 3");
+      await expect(customerTour.getByRole("button", { name: "Back" })).toBeDisabled();
+      await expect(photoBtn).toHaveAttribute("data-tour-highlighted", "true");
+      await assertNoOverlap(await photoBtn.boundingBox(), await customerTour.boundingBox());
+      await assertNoHorizontalOverflow(page);
+
+      // Keyboard Escape closes tour and returns focus to trigger; replay restarts at 1 of 3
+      await page.keyboard.press("Escape");
+      await expect(customerTour).toHaveCount(0);
+      await expect(quickTourTrigger).toBeFocused();
+
+      // Switch to 390px and replay full 3-step Customer tour
+      await page.setViewportSize({ width: 390, height: 844 });
+      await quickTourTrigger.click();
+      await expect(customerTour.locator("[data-tour-progress]")).toHaveText("1 of 3");
+      const nextBtn = customerTour.getByRole("button", { name: "Next" });
+      const closeBtn = customerTour.getByRole("button", { name: /Close/i });
+      expect((await nextBtn.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(43);
+      expect((await closeBtn.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(43);
+
+      await nextBtn.click();
+      await expect(customerTour.locator("[data-tour-progress]")).toHaveText("2 of 3");
+      await expect(customerTour).toContainText("Know the part number?");
+      await expect(customerTour).toContainText(
+        "Browse parts and search by part number. If it needs a closer look, request a quote.",
+      );
+      await expect(browseLink).toHaveAttribute("data-tour-highlighted", "true");
+      await assertNoOverlap(await browseLink.boundingBox(), await customerTour.boundingBox());
+
+      await customerTour.getByRole("button", { name: "Next" }).click();
+      await expect(customerTour.locator("[data-tour-progress]")).toHaveText("3 of 3");
+      await expect(customerTour).toContainText("Try a demo order.");
+      await expect(customerTour).toContainText(
+        "Review the quote, simulate payment, and save your order reference. No card needed.",
+      );
+      await expect(customerTour.getByRole("button", { name: "Done" })).toBeVisible();
+      await expect(customerTour.getByRole("button", { name: "Next" })).toHaveCount(0);
+
+      // Verify Customer tour itself mutated zero data
+      expect(await freshOrderCount()).toBe(0);
+
+      // Step 3 link leads directly to eligible sample in Browse Parts (without placing an order)
+      await customerTour.getByRole("link", { name: /Open PT4625-5M-6\/18-MPI/i }).click();
+      await page.waitForURL((url) => url.pathname === "/sandbox");
+      await expect(page.locator(`[data-sandbox-part="${ELIGIBLE}"]`)).toBeVisible();
+      expect(await freshOrderCount()).toBe(0);
+
+      // 4. Sign in via visible Owner Desk link and run Owner tour while 0 orders exist (safe empty fallback, no seeding)
+      await page.getByRole("link", { name: "Owner Desk" }).click();
+      await page.waitForURL((url) => url.pathname === "/sign-in");
+      await page.getByLabel("Email address").fill(TEST_OWNER_EMAIL);
+      await page.getByLabel("Password").fill(TEST_OWNER_PASSWORD);
+      await page.getByRole("button", { name: "Sign in" }).click();
+      await page.waitForURL((url) => url.pathname === "/owner");
+
+      await page.setViewportSize({ width: 320, height: 668 });
+      const ownerTourTrigger = page.locator('[data-tour-trigger="owner"]');
+      await expect(ownerTourTrigger).toBeVisible();
+      await assertNoHorizontalOverflow(page);
+      await ownerTourTrigger.click();
+
+      const ownerTour = page.locator('[data-demo-tour="owner"]');
+      await expect(ownerTour).toBeVisible();
+      await expect(ownerTour.locator("[data-tour-progress]")).toHaveText("1 of 3");
+      await expect(ownerTour).toContainText("Review a quote request.");
+      const quoteQueueTab = page.getByRole("button", { name: "Quote queue", exact: true });
+      await expect(quoteQueueTab).toHaveAttribute("data-tour-highlighted", "true");
+      await assertNoOverlap(await quoteQueueTab.boundingBox(), await ownerTour.boundingBox());
+      await ownerTour.getByRole("button", { name: "Open Quote queue" }).click();
+      await expect(page.getByRole("heading", { name: "Quote queue" })).toBeVisible();
+      await assertNoHorizontalOverflow(page);
+
+      await ownerTour.getByRole("button", { name: "Next" }).click();
+      await expect(ownerTour.locator("[data-tour-progress]")).toHaveText("2 of 3");
+      await expect(ownerTour).toContainText("Find a demo order.");
+      const demoOrdersTab = page.getByRole("button", { name: "Demo orders", exact: true });
+      await expect(demoOrdersTab).toHaveAttribute("data-tour-highlighted", "true");
+      await assertNoOverlap(await demoOrdersTab.boundingBox(), await ownerTour.boundingBox());
+      await ownerTour.getByRole("button", { name: "Open Demo orders" }).click();
+      await expect(page.locator("[data-sandbox-owner-orders]")).toBeVisible();
+
+      await ownerTour.getByRole("button", { name: "Next" }).click();
+      await expect(ownerTour.locator("[data-tour-progress]")).toHaveText("3 of 3");
+      await expect(ownerTour).toContainText("Check the purchase order.");
+      await expect(ownerTour.locator("[data-tour-fallback]")).toContainText(/no demo orders yet/i);
+      await expect(ownerTour.getByRole("button", { name: "Done" })).toBeVisible();
+      expect(await freshOrderCount()).toBe(0);
+
+      // Replay check: Done closes, clicking Owner tour restarts at 1 of 3
+      await ownerTour.getByRole("button", { name: "Done" }).click();
+      await expect(ownerTour).toHaveCount(0);
+      await expect(ownerTourTrigger).toBeFocused();
+      await ownerTourTrigger.click();
+      await expect(ownerTour.locator("[data-tour-progress]")).toHaveText("1 of 3");
+      await ownerTour.getByRole("button", { name: "Next" }).click();
+      await ownerTour.getByRole("button", { name: "Next" }).click();
+
+      // 5. Follow Owner tour's Back to Customer Site link -> complete simulated purchase -> find TEST PO -> return to customer home using visible controls only
+      await page.setViewportSize({ width: 390, height: 844 });
+      await ownerTour.getByRole("link", { name: "Back to Customer Site" }).click();
+      await page.waitForURL((url) => url.pathname === "/request-quote");
+
+      await page.locator("[data-part-photo-bar='true']").getByRole("link", { name: "Browse Parts" }).click();
+      await page.waitForURL((url) => url.pathname === "/sandbox");
+      await page.locator(`[data-sandbox-part="${ELIGIBLE}"]`).getByRole("button", { name: "Select for demo checkout" }).click();
+      await page.getByLabel("Quantity", { exact: true }).fill("2");
+      await page.getByRole("button", { name: "Use fictional demo address" }).click();
+      await page.getByRole("button", { name: "Review demo quote" }).click();
+      await page.getByRole("button", { name: "Continue to simulated payment" }).click();
+      await page.getByRole("button", { name: "Complete simulated payment" }).click();
+
+      const confirm = page.locator("[data-sandbox-confirmation]");
+      await expect(confirm).toBeVisible();
+      const orderRef = (await confirm.getAttribute("data-sandbox-confirmation")) || "";
+      expect(orderRef.startsWith("SBX-ORD-")).toBe(true);
+
+      // Navigate to Owner Desk via visible header link -> Demo orders -> find TEST PO -> Back to Customer Site
+      await page.getByRole("link", { name: "Owner Desk" }).click();
+      await page.waitForURL((url) => url.pathname === "/owner");
+      await page.getByRole("button", { name: "Demo orders" }).click();
+      await page.getByLabel("Search demo orders").fill(orderRef);
+      await page.locator(`[data-sandbox-order-ref-row="${orderRef}"]`).click();
+      const detail = page.locator(`[data-sandbox-order-detail="${orderRef}"]`);
+      await expect(detail).toBeVisible();
+      expect((await detail.getAttribute("data-sandbox-po-card"))?.startsWith("TEST-PO-")).toBe(true);
+      await expect(detail).toContainText("Recorded locally. Not sent to MPI.");
+
+      await page.getByRole("link", { name: "Back to Customer Site" }).click();
+      await page.waitForURL((url) => url.pathname === "/request-quote");
+      await expect(
+        page.locator("[data-part-photo-bar='true']").getByRole("button", { name: "Send a part photo" }),
+      ).toBeVisible();
+    } finally {
+      await ctx.close();
+    }
+  } finally {
+    await freshOwnerApi.dispose();
+    await fresh.stop();
   }
 });
