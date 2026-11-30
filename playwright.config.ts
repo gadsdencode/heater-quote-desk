@@ -49,6 +49,10 @@ export default defineConfig({
       env: {
         QUOTE_DATA_DIR: dataDir,
         QUOTE_SKIP_DOTENV: "1",
+        DATABASE_URL: "",
+        POSTGRES_URL: "",
+        QUOTE_TEST_DATABASE_URL: "",
+        QUOTE_LIVE_AI_TEST: "",
         EMAIL_TEST_MAILBOX_DIR: mailboxDir,
         APP_ORIGIN: "http://localhost:" + port,
         BETTER_AUTH_URL: "http://localhost:" + port,

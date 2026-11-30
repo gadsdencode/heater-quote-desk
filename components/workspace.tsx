@@ -22,6 +22,7 @@ import {
   LogOut,
   Mail,
   MessageSquare,
+  PackageCheck,
   Paperclip,
   PencilLine,
   Phone,
@@ -33,8 +34,11 @@ import {
 import { Button } from "./ui/button";
 import { Dialog } from "./dialog";
 import { Intake } from "./intake";
+import { IntakeTriageSummary } from "./intake-triage";
 import { RecordImport } from "./records";
+import { SandboxOwnerOrders } from "./sandbox-owner-orders";
 import { BrandMark } from "./shared/quote-ui";
+import type { LocalPurchaseOrder } from "@/lib/sandbox/delivery";
 import { api, readableDate, type Workspace } from "@/lib/client";
 import { signOutAllApi } from "@/lib/customer-client";
 import {
@@ -213,6 +217,8 @@ function Dossier({
           ))}
         </dl>
 
+        <IntakeTriageSummary quote={q} decision={decision} />
+
         {!q.confirmed && decision.conflict && (
           <div className="dossier-conflict" role="alert">
             <AlertTriangle size={14} />
@@ -357,16 +363,20 @@ function Dossier({
 export function WorkspaceView({
   initial,
   ownerEmail,
+  sandboxActive = false,
+  initialSandboxOrders = [],
 }: {
   initial: Workspace;
   ownerEmail?: string;
+  sandboxActive?: boolean;
+  initialSandboxOrders?: LocalPurchaseOrder[];
 }) {
   const [signingOut, setSigningOut] = useState(false);
   const [data, setData] = useState(initial),
     [id, setId] = useState(initial.quotes[0].id),
-    [tab, setTab] = useState<"Workbench" | "Quote queue" | "Source library">(
-      "Workbench",
-    );
+    [tab, setTab] = useState<
+      "Workbench" | "Quote queue" | "Source library" | "Demo orders"
+    >("Workbench");
   const [minimized, setMinimized] = useState(false),
     [panel, setPanel] = useState<Panel>(null),
     [busy, setBusy] = useState(false),
@@ -562,26 +572,35 @@ export function WorkspaceView({
           </span>
         </div>
         <nav aria-label="Workspace">
-          {(["Workbench", "Quote queue", "Source library"] as const).map(
-            (t, i) => {
-              const Icon = [Layers3, Inbox, Archive][i];
-              return (
-                <button
-                  type="button"
-                  className={t === tab ? "selected" : ""}
-                  key={t}
-                  onClick={() => {
-                    setTab(t);
-                    setQuery("");
-                    setErr("");
-                  }}
-                >
-                  <Icon size={16} />
-                  {t}
-                </button>
-              );
-            },
-          )}
+          {(
+            sandboxActive
+              ? (["Workbench", "Quote queue", "Source library", "Demo orders"] as const)
+              : (["Workbench", "Quote queue", "Source library"] as const)
+          ).map((t) => {
+            const Icon =
+              t === "Workbench"
+                ? Layers3
+                : t === "Quote queue"
+                  ? Inbox
+                  : t === "Source library"
+                    ? Archive
+                    : PackageCheck;
+            return (
+              <button
+                type="button"
+                className={t === tab ? "selected" : ""}
+                key={t}
+                onClick={() => {
+                  setTab(t);
+                  setQuery("");
+                  setErr("");
+                }}
+              >
+                <Icon size={16} />
+                {t}
+              </button>
+            );
+          })}
         </nav>
         <div className="bar-right">
           <Button
@@ -622,6 +641,15 @@ export function WorkspaceView({
         </div>
       </header>
 
+      {sandboxActive && (
+        <div className="demo-mode-strip" data-demo-mode-banner="true" role="status">
+          <span className="demo-mode-pill">Demo mode</span>
+          <span>
+            Local sandbox active — Demo orders are recorded locally and never sent to MPI.
+          </span>
+        </div>
+      )}
+
       <main className="shell">
         {err && !panel && (
           <p className="error" role="alert">
@@ -629,7 +657,9 @@ export function WorkspaceView({
           </p>
         )}
 
-        {tab === "Workbench" ? (
+        {tab === "Demo orders" && sandboxActive ? (
+          <SandboxOwnerOrders initialOrders={initialSandboxOrders} />
+        ) : tab === "Workbench" ? (
           <div className="workbench-wrap">
             <div
               className={"workbench-board" + (minimized ? " minimized" : "")}

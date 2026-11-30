@@ -1,5 +1,6 @@
 import "server-only";
 import { z } from "zod";
+import catalog from "@/data/watlow.json";
 import {
   getCustomerLinkedRawRequest,
   listCustomerLinkedRawRequests,
@@ -7,6 +8,7 @@ import {
 } from "./store";
 import {
   formatMeasurement,
+  measurementToInches,
   quoteNo,
   type Quote,
 } from "./domain";
@@ -91,6 +93,36 @@ function certaintyOf(field: TrackedField): "confirmed" | "uncertain" | "unknown"
   return "confirmed";
 }
 
+function partKey(part: string): string {
+  return part.toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+
+function catalogEntryForPart(part: string | null | undefined) {
+  if (!part?.trim()) return null;
+  const key = partKey(part);
+  return catalog.find((entry) => partKey(entry.part) === key) ?? null;
+}
+
+function measurementConflicts(
+  field: TrackedField | null | undefined,
+  targetInches: number,
+): boolean {
+  if (!field || field.provenance === "unknown") return false;
+  const inches = measurementToInches(field);
+  if (inches === null) return false;
+  return Math.abs(inches - targetInches) > 0.05;
+}
+
+function alignedInchField(amount: number, noun: string): TrackedField {
+  return {
+    value: `${amount} in`,
+    numericValue: amount,
+    unit: "in",
+    provenance: "customer_provided",
+    note: `Matches the ${noun} on the confirmed part from the previous request. Confirm it still applies.`,
+  };
+}
+
 function specsFromLinkedRequest(raw: LinkedRawCustomerRequest): CustomerSpecItem[] {
   const { draft, quote } = raw;
   const specs: CustomerSpecItem[] = [];
@@ -112,21 +144,41 @@ function specsFromLinkedRequest(raw: LinkedRawCustomerRequest): CustomerSpecItem
         ...(draft.wattage.note ? { note: draft.wattage.note } : {}),
       });
     }
-    if (draft.lengthValue) {
-      specs.push({
-        label: "Length",
-        value:
-          draft.lengthValue.provenance === "unknown"
-            ? "Unknown"
-            : formatMeasurement(draft.lengthValue, {
-                fallbackUnit:
-                  draft.lengthValue.unit === undefined
-                    ? draft.dimensionsUnit
-                    : null,
-              }),
-        certainty: certaintyOf(draft.lengthValue),
-        ...(draft.lengthValue.note ? { note: draft.lengthValue.note } : {}),
-      });
+    const confirmedCatalog = catalogEntryForPart(quote.confirmed?.part);
+    if (draft.lengthValue || confirmedCatalog) {
+      const originalLength = draft.lengthValue
+        ? draft.lengthValue.provenance === "unknown"
+          ? "Unknown"
+          : formatMeasurement(draft.lengthValue, {
+              fallbackUnit:
+                draft.lengthValue.unit === undefined
+                  ? draft.dimensionsUnit
+                  : null,
+            })
+        : "";
+      const confirmedLengthDiffers = Boolean(
+        confirmedCatalog &&
+          (!draft.lengthValue ||
+            draft.lengthValue.provenance === "unknown" ||
+            measurementConflicts(draft.lengthValue, confirmedCatalog.lengthIn)),
+      );
+      if (confirmedLengthDiffers && confirmedCatalog) {
+        specs.push({
+          label: "Length",
+          value: `${confirmedCatalog.lengthIn} in`,
+          certainty: "confirmed",
+          note: originalLength
+            ? `Original request recorded ${originalLength}. Confirmed part ${confirmedCatalog.part} is ${confirmedCatalog.lengthIn} in.`
+            : `Confirmed part ${confirmedCatalog.part} is ${confirmedCatalog.lengthIn} in. The original request did not record a length.`,
+        });
+      } else if (draft.lengthValue) {
+        specs.push({
+          label: "Length",
+          value: originalLength || "Unknown",
+          certainty: certaintyOf(draft.lengthValue),
+          ...(draft.lengthValue.note ? { note: draft.lengthValue.note } : {}),
+        });
+      }
     }
     if (draft.diameterValue) {
       specs.push({
@@ -297,25 +349,97 @@ export async function buildReorderDraftPatchForCustomer(input: {
   };
 
   if (draft) {
-    if (draft.partNumber.trim()) {
-      patch.partNumber = draft.partNumber.trim();
+    const confirmedPart = detail.confirmedPartNumber;
+    const confirmedCatalog = catalogEntryForPart(confirmedPart);
+    const originalPart = draft.partNumber.trim();
+    const partSuperseded = Boolean(
+      confirmedPart &&
+        originalPart &&
+        partKey(originalPart) !== partKey(confirmedPart),
+    );
+    const carryConfirmedPart = Boolean(
+      confirmedPart && (partSuperseded || !originalPart),
+    );
+
+    if (carryConfirmedPart && confirmedPart) {
+      const carriedPart = confirmedCatalog?.part ?? confirmedPart;
+      patch.partNumber = carriedPart;
       patch.partNumberUnknown = false;
-    } else if (detail.confirmedPartNumber) {
-      // Suggest the previously verified part while allowing the customer & owner to confirm for this request.
-      patch.suggestedCatalogPart = detail.confirmedPartNumber;
-      patch.partNumberUnknown = draft.partNumberUnknown;
+      patch.suggestedCatalogPart = carriedPart;
+      patch.customerSelection = {
+        kind: partSuperseded ? "correction" : "explicit_choice",
+        part: carriedPart,
+        lengthIn: confirmedCatalog?.lengthIn ?? null,
+        field: "partNumber",
+        wording: partSuperseded
+          ? `Carry forward confirmed part ${carriedPart} instead of ${originalPart}.`
+          : `Carry forward confirmed part ${carriedPart} from the previous request.`,
+        source: "Previous request confirmed by the quoting desk",
+      };
+    } else if (originalPart) {
+      patch.partNumber = originalPart;
+      patch.partNumberUnknown = false;
     } else {
       patch.partNumberUnknown = draft.partNumberUnknown;
     }
+
     if (draft.voltage) patch.voltage = { ...draft.voltage };
     if (draft.wattage) patch.wattage = { ...draft.wattage };
-    if (draft.lengthValue) patch.lengthValue = { ...draft.lengthValue };
-    if (draft.diameterValue) patch.diameterValue = { ...draft.diameterValue };
-    patch.dimensionsUnit = draft.dimensionsUnit;
+
+    const alignLength = Boolean(
+      confirmedCatalog &&
+        (partSuperseded ||
+          !draft.lengthValue ||
+          draft.lengthValue.provenance === "unknown" ||
+          measurementConflicts(draft.lengthValue, confirmedCatalog.lengthIn)),
+    );
+    if (alignLength && confirmedCatalog) {
+      patch.lengthValue = alignedInchField(confirmedCatalog.lengthIn, "length");
+      patch.dimensionsUnit = "in";
+    } else if (draft.lengthValue) {
+      patch.lengthValue = { ...draft.lengthValue };
+    }
+
+    const alignDiameter = Boolean(
+      confirmedCatalog &&
+        draft.diameterValue &&
+        measurementConflicts(draft.diameterValue, confirmedCatalog.diameterIn),
+    );
+    if (alignDiameter && confirmedCatalog) {
+      patch.diameterValue = alignedInchField(
+        confirmedCatalog.diameterIn,
+        "diameter",
+      );
+    } else if (draft.diameterValue) {
+      patch.diameterValue = { ...draft.diameterValue };
+    }
+
+    if (!alignLength) patch.dimensionsUnit = draft.dimensionsUnit;
     if (draft.phone.trim()) patch.phone = draft.phone.trim();
   } else if (detail.confirmedPartNumber) {
-    patch.suggestedCatalogPart = detail.confirmedPartNumber;
+    const carriedPart =
+      catalogEntryForPart(detail.confirmedPartNumber)?.part ??
+      detail.confirmedPartNumber;
+    patch.partNumber = carriedPart;
+    patch.partNumberUnknown = false;
+    patch.suggestedCatalogPart = carriedPart;
+    const entry = catalogEntryForPart(carriedPart);
+    if (entry) {
+      patch.lengthValue = alignedInchField(entry.lengthIn, "length");
+      patch.dimensionsUnit = "in";
+    }
+    patch.customerSelection = {
+      kind: "explicit_choice",
+      part: carriedPart,
+      lengthIn: entry?.lengthIn ?? null,
+      field: "partNumber",
+      wording: `Carry forward confirmed part ${carriedPart} from the previous request.`,
+      source: "Previous request confirmed by the quoting desk",
+    };
   }
+
+  // Prices, supplier cost, and markup stay on the original quote. This patch
+  // never copies them onto the new request.
 
   return { patch, sourceReference: detail.reference };
 }

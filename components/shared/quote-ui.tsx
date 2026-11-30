@@ -67,6 +67,10 @@ export function PublicCatalogPlates({
             target="_blank"
             rel="noreferrer"
             aria-label={`Open ${c.source} for ${c.part}`}
+            data-buyer-part={c.part}
+            data-buyer-voltage={`${c.voltage} V`}
+            data-buyer-watts={`${c.watts} W`}
+            data-buyer-length={`${c.lengthIn} in`}
           >
             <div className="plate-top">
               <span className="spec-length">

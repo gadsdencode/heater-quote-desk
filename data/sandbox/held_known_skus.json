@@ -1,0 +1,32 @@
+{
+  "source": "/workspace/hcc-erp/staging/OVERNIGHT_REPORT_20261101.md",
+  "reason": "About 25 live MPI SKUs use HCC-invented part numbers (not found on MPI's store) and/or HCC list/online prices below MPI public list. Held until Dennis's catalog arrives and Brian approves any fix. Do not publish, do not edit hcc_catalog_items.",
+  "skus": [
+    "MP-CAB-6B-PN20",
+    "MP-CAB-8S-PN20",
+    "MPI-C6-10FT",
+    "MPI-C6-20FT",
+    "MPI-C6-30FT",
+    "MPI-MB-J-6",
+    "MPI-TK-1220",
+    "MPI-MG100-5M-6",
+    "MPI-MG200-10M-6/18",
+    "MPI-RD-10000-6",
+    "MPI-RD-1500-6",
+    "MPI-RD-3000-6",
+    "MPI-RD-5000-3",
+    "MPI-RD-5000-6",
+    "MPI-RD-7500-6",
+    "MPI-T401-10M-6",
+    "MPI-T401-3M-6",
+    "MPI-T401-5M-6",
+    "MPI-T402-10M-6/18",
+    "MPI-T402-3M-6/18",
+    "MPI-T402-5M-12/18",
+    "MPI-T402-5M-6/18",
+    "MPI-T403-10M-6/18-J",
+    "MPI-T403-5M-6/18-J",
+    "MPI-T412-10M-6/18-420",
+    "MPI-T412-5M-6/18-420"
+  ]
+}

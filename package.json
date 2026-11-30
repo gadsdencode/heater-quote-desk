@@ -12,7 +12,8 @@
     "typecheck": "node scripts/run.mjs tsc --noEmit",
     "test": "node scripts/run.mjs playwright test",
     "db:migrate": "node scripts/db-migrate.mjs",
-    "auth:provision-owner": "node scripts/provision-owner.mjs"
+    "auth:provision-owner": "node scripts/provision-owner.mjs",
+    "sandbox:phone": "node scripts/sandbox-phone.mjs"
   },
   "dependencies": {
     "@ai-sdk/openai": "3.0.145",

@@ -84,6 +84,11 @@ function hasConfiguredEmailProvider(): boolean {
 function localMailboxDir(): string | null {
   const explicit = process.env.EMAIL_TEST_MAILBOX_DIR?.trim();
   if (explicit) return explicit;
+  if (process.env.SANDBOX_MODE?.trim() === "1") {
+    const baseDir =
+      process.env.QUOTE_DATA_DIR?.trim() || join(process.cwd(), ".quote-desk-sandbox");
+    return join(baseDir, "mailbox");
+  }
   if (!isHosted() && !hasConfiguredEmailProvider()) {
     const baseDir =
       process.env.QUOTE_DATA_DIR?.trim() || join(process.cwd(), ".quote-desk");

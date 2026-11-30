@@ -382,6 +382,7 @@ export function MyRequestDetailView({
                           ? "Uncertain clue"
                           : "Not sure"}
                     </span>
+                    {spec.note ? <span className="rfq-muted-line"> {spec.note}</span> : null}
                   </li>
                 ))}
               </ul>

@@ -55,6 +55,15 @@ const postgresUrl = () =>
   process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || "";
 
 export function usePostgres(): boolean {
+  if (process.env.SANDBOX_MODE?.trim() === "1") {
+    if (postgresUrl() || isHosted()) {
+      throw new Problem(
+        "Sandbox mode requires isolated local SQLite storage.",
+        503,
+      );
+    }
+    return false;
+  }
   if (postgresUrl()) return true;
   if (isHosted()) {
     throw new Problem(

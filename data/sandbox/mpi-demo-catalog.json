@@ -1,0 +1,32 @@
+{
+  "source": "sandbox-demo",
+  "note": "Private sandbox fixtures only. The eligible price is a historical demonstration figure, not current stock, a live MPI price, or a commercial offer. No supplier images are included.",
+  "items": [
+    {
+      "sku": "PT4625-5M-6/18-MPI",
+      "name": "MPI Melt Pressure Transmitter",
+      "description": "MPI Melt Pressure Transmitter, 0–5,000 PSI (0–5 VDC, 6\" rigid + 18\" flex, 1/2\"-20 UNF)",
+      "specs": [
+        "0–5,000 PSI",
+        "0–5 VDC output",
+        "6\" rigid + 18\" flex",
+        "1/2\"-20 UNF"
+      ],
+      "listCents": 87000,
+      "currency": "usd",
+      "eligibility": "standard"
+    },
+    {
+      "sku": "MPI-T402-5M-6/18",
+      "name": "MPI-T402 Thermocouple",
+      "description": "Held thermocouple example for the sandbox",
+      "specs": [
+        "5 m",
+        "6/18"
+      ],
+      "listCents": 123456,
+      "currency": "usd",
+      "eligibility": "held"
+    }
+  ]
+}

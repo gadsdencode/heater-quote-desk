@@ -24,6 +24,7 @@ import { z } from "zod";
 import {
   AlertTriangle,
   ArrowUp,
+  Camera,
   Check,
   ClipboardList,
   ExternalLink,
@@ -31,6 +32,7 @@ import {
   HelpCircle,
   Paperclip,
   RefreshCw,
+  ShoppingBag,
   Square,
   X,
 } from "lucide-react";
@@ -68,9 +70,11 @@ export type CustomerCopilotProps = {
   busy: boolean;
   hasEarlierMessages?: boolean;
   isAuthenticatedCustomer?: boolean;
+  sandboxActive?: boolean;
   onPatchDraft: (patch: CustomerDraftPatch) => Promise<CustomerSafeDraft | null>;
   onRefreshDraft: () => Promise<void>;
   onOpenControl: (target: CustomerIntakeTarget) => void;
+  onSendPartPhoto: () => void;
   onAcceptOcrSuggestion: (suggestion: OcrSuggestion) => Promise<void>;
   onDismissOcrSuggestion: (suggestionId: string) => Promise<void>;
 };
@@ -815,8 +819,10 @@ function CustomerTranscript({
     draft,
     busy,
     hasEarlierMessages = false,
+    sandboxActive = false,
     onPatchDraft,
     onOpenControl,
+    onSendPartPhoto,
   } = useCustomerScene();
   const {
     composerText,
@@ -983,6 +989,15 @@ function CustomerTranscript({
                 <div className="rfq-welcome-actions">
                   <Button
                     type="button"
+                    size="lg"
+                    disabled={busy}
+                    onClick={onSendPartPhoto}
+                  >
+                    <Camera size={18} />
+                    Send a part photo
+                  </Button>
+                  <Button
+                    type="button"
                     variant="outline"
                     disabled={busy}
                     onClick={() => onOpenControl("attachment_picker")}
@@ -999,6 +1014,14 @@ function CustomerTranscript({
                     <ClipboardList size={15} />
                     Enter details directly
                   </Button>
+                  {sandboxActive && (
+                    <Button asChild variant="outline">
+                      <Link href="/sandbox">
+                        <ShoppingBag size={15} />
+                        Browse MPI demo catalog
+                      </Link>
+                    </Button>
+                  )}
                 </div>
               </div>
             </MotionReveal>

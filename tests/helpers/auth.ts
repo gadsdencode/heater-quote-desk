@@ -36,13 +36,20 @@ export function provisionTestOwner(options: {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     QUOTE_SKIP_DOTENV: "1",
+    POSTGRES_URL: "",
+    QUOTE_TEST_DATABASE_URL: "",
+    QUOTE_LIVE_AI_TEST: "",
   };
   delete env.DATABASE_URL;
   delete env.POSTGRES_URL;
+  delete env.QUOTE_TEST_DATABASE_URL;
+  delete env.QUOTE_LIVE_AI_TEST;
   delete env.VERCEL;
-  if (options.databaseUrl) {
-    env.DATABASE_URL = options.databaseUrl;
-  } else if (options.dataDir) {
+  env.POSTGRES_URL = "";
+  env.QUOTE_TEST_DATABASE_URL = "";
+  env.QUOTE_LIVE_AI_TEST = "";
+  env.DATABASE_URL = options.databaseUrl || "";
+  if (options.dataDir) {
     env.QUOTE_DATA_DIR = options.dataDir;
   }
 

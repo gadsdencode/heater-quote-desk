@@ -17,6 +17,7 @@ const appOrigin = () =>
     : "http://localhost:3000");
 const callback = () => appOrigin() + "/api/outlook/callback";
 export const outlookConfigured = () =>
+  process.env.SANDBOX_MODE?.trim() !== "1" &&
   Boolean(process.env.MS_CLIENT_ID && process.env.MS_CLIENT_SECRET);
 type Session = {
   client: ConfidentialClientApplication;
