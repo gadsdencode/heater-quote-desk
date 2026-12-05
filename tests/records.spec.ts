@@ -1,6 +1,23 @@
 import { test, expect } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { signInAsOwner, signInOwnerApi } from "./helpers/auth";
+
+test("hosted extraction routes include the runtime PDF and English OCR assets", () => {
+  for (const route of ["desk", "public/rfq/extract", "public/rfq/copilot/[[...slug]]"]) {
+    const trace = join(".next/server/app/api", route, "route.js.nft.json");
+    const files: string[] = JSON.parse(readFileSync(trace, "utf8")).files;
+    for (const asset of [
+      "pdf-parse/dist/worker/pdf.worker.mjs",
+      "@tesseract.js-data/eng/4.0.0/eng.traineddata.gz",
+      "tesseract-core-lstm.wasm",
+      "tesseract-core-simd-lstm.wasm",
+      "tesseract-core-relaxedsimd-lstm.wasm",
+    ]) {
+      expect(files.some((file) => file.endsWith("/" + asset)), route + " requires " + asset).toBe(true);
+    }
+  }
+});
 
 test("review a batch beside each original and save corrected fields", async ({
   page,
