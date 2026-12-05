@@ -1,5 +1,6 @@
 import { isHostedSandboxPreview, requireSandboxRequest } from "@/lib/sandbox/access";
 import { sandboxFailure } from "@/lib/sandbox/http";
+import { modelServer } from "@/lib/model-server";
 import { stripeAdapterStatus } from "@/lib/sandbox/stripe";
 import { runtimeHoldSkus } from "@/lib/sandbox/store";
 
@@ -18,7 +19,7 @@ export async function GET(req: Request) {
           storage: "postgres_preview",
           isolatedPreviewDatabase: true,
           postgresConfigured: true,
-          liveAiDisabled: true,
+          liveAiDisabled: !modelServer(),
           outboundEmailDisabled: true,
           stripe,
           supplierSink: "local_outbox",

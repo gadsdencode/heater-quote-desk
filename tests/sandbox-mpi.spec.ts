@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, request, test, type APIRequestContext, type Page } from "@playwright/test";
+import { startAppProcess } from "./helpers/app-process";
 import {
   assertSandboxHost,
   isHostedSandboxPreview,
@@ -975,6 +976,39 @@ test("quick tours, one-link customer/owner navigation, accessibility, narrow vie
   } finally {
     await freshOwnerApi.dispose();
     await fresh.stop();
+  }
+});
+
+test("hosted sandbox offers quote chat only for the configured Mac mini", async ({ request: client }) => {
+  const previewEnv = {
+    VERCEL: "1",
+    VERCEL_ENV: "preview",
+    SANDBOX_MODE: "1",
+    SANDBOX_PREVIEW_MODE: "1",
+    SANDBOX_ACCESS_TOKEN: SANDBOX_ACCESS_TOKEN,
+    SANDBOX_PREVIEW_DATABASE_URL: "postgresql://localhost:1/demo1",
+    QUOTE_MODEL: "icdu",
+    QUOTE_LLM_API_KEY: "server-only-test-value",
+  };
+  for (const [baseURL, enabled] of [
+    ["https://icdu-api.uterpi.com/v1/", true],
+    ["https://another-provider.invalid/v1", false],
+  ] as const) {
+    const app = await startAppProcess({
+      port: 3246,
+      extraEnv: { ...previewEnv, QUOTE_LLM_BASE_URL: baseURL },
+      healthPath: "/request-quote",
+    });
+    try {
+      // Discover the real runtime without starting a chat or a database session.
+      const response = await client.get(app.url + "/api/public/rfq/copilot/info");
+      expect(response.status()).toBe(enabled ? 200 : 503);
+      const body = await response.text();
+      if (enabled) expect(body).toContain("customer_rfq");
+      expect(body).not.toContain(previewEnv.QUOTE_LLM_API_KEY);
+    } finally {
+      await app.stop();
+    }
   }
 });
 
