@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Mail, Phone, Paperclip, ScanText, Inbox } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api, uploadFile, fileId, type Workspace } from "@/lib/client";
@@ -30,7 +30,9 @@ export function Intake({
   const [channel, setChannel] = useState<"Phone" | "Outlook">("Phone"),
     [list, setList] = useState<MailRow[]>([]),
     [busy, setBusy] = useState(false),
-    [err, setErr] = useState("");
+    [err, setErr] = useState(""),
+    [quantityReview, setQuantityReview] = useState("");
+  const quantityEditedRef = useRef(false);
   const [entry, set] = useState<Entry>({
     title: "",
     customer: "",
@@ -58,6 +60,8 @@ export function Intake({
       action: "read-mail",
       id,
     });
+    quantityEditedRef.current = false;
+    setQuantityReview("");
     set({ ...mail, quantity: 1 });
   }
   return (
@@ -70,6 +74,8 @@ export function Intake({
             disabled={busy}
             onClick={() => {
               setChannel(v);
+              quantityEditedRef.current = false;
+              setQuantityReview("");
               set({
                 title: "",
                 customer: "",
@@ -212,12 +218,22 @@ export function Intake({
                     notes: entry.notes,
                     files: entry.files.map(fileId),
                   });
+                  const parsedQty = Number.parseInt(v.quantity || "", 10);
+                  const validExtractedQty =
+                    /^\d+$/.test((v.quantity || "").trim()) &&
+                    Number.isInteger(parsedQty) &&
+                    parsedQty >= 1 &&
+                    parsedQty <= 10000
+                      ? parsedQty
+                      : null;
                   set((e) => ({
                     ...e,
                     title: v.title || e.title,
                     customer: e.customer || v.customer,
                     quantity:
-                      Number(v.quantity) > 0 ? Number(v.quantity) : e.quantity,
+                      !quantityEditedRef.current && validExtractedQty !== null
+                        ? validExtractedQty
+                        : e.quantity,
                     notes: e.notes || v.notes,
                     evidence: [
                       ["Manufacturer", v.manufacturer],
@@ -232,6 +248,14 @@ export function Intake({
                       .join("\n")
                       .slice(0, 6000),
                   }));
+                  if (!quantityEditedRef.current) {
+                    setQuantityReview(
+                      validExtractedQty === null
+                        ? v.quantityReview ||
+                            "Quantity could not be confirmed automatically — review Quantity before creating the quote."
+                        : "",
+                    );
+                  }
                 })
               }
             >
@@ -265,10 +289,23 @@ export function Intake({
                 min="1"
                 max="10000"
                 value={entry.quantity}
-                onChange={(e) => field("quantity", Number(e.target.value))}
+                onChange={(e) => {
+                  quantityEditedRef.current = true;
+                  setQuantityReview("");
+                  field("quantity", Number(e.target.value));
+                }}
               />
             </label>
           </div>
+          {quantityReview && (
+            <p
+              role="status"
+              className="review-note"
+              data-quantity-review="true"
+            >
+              {quantityReview}
+            </p>
+          )}
           <Button disabled={busy}>Create quote</Button>
         </form>
       )}

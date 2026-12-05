@@ -45,6 +45,14 @@ import type {
 } from "@/lib/customer-rfq";
 import { publicCatalogLookupParamsSchema } from "@/lib/customer-rfq";
 import {
+  extractFirstMessageClues,
+  isEarlierOrderRefSupportedByTurn,
+  isLengthUpdateSupportedByTurn,
+  isManufacturerSupportedByTurn,
+  isWatlowCatalogSuggestionAllowed,
+  matchExactPartNumberInText,
+} from "@/lib/customer-turn-routing";
+import {
   formatMeasurement,
   normalizeTrackedMeasurement,
 } from "@/lib/domain";
@@ -166,80 +174,6 @@ function toTrackedField(
   };
 }
 
-function extractFirstMessageClues(
-  text: string,
-  current: CustomerSafeDraft,
-): CustomerDraftPatch {
-  // Only capture initial wording and baseline clues on the very first message
-  // so subsequent manual form edits are never touched.
-  if (current.originalMessage.trim()) return {};
-  const patch: CustomerDraftPatch = {
-    originalMessage: text,
-  };
-  if (!current.description.trim()) {
-    patch.description = text;
-  }
-  const numQty = text.match(
-    /\b(\d+)\s+(?:more|units?|heaters?|pieces?|cartridge|watlow)\b/i,
-  );
-  if (numQty && current.quantity === 1) {
-    const parsed = Number.parseInt(numQty[1], 10);
-    if (parsed >= 1 && parsed <= 10000) patch.quantity = parsed;
-  } else if (current.quantity === 1) {
-    const words: Record<string, number> = {
-      one: 1,
-      two: 2,
-      three: 3,
-      four: 4,
-      five: 5,
-      six: 6,
-    };
-    for (const [w, n] of Object.entries(words)) {
-      if (
-        new RegExp(
-          `\\b(?:need|quote\\s+me|want|order|buy)\\s+${w}\\b|\\b${w}\\s+(?:more|units?|heaters?|watlow|cartridge)\\b`,
-          "i",
-        ).test(text)
-      ) {
-        patch.quantity = n;
-        break;
-      }
-    }
-  }
-  if (!current.manufacturer.trim() && /\bwatlow\b/i.test(text)) {
-    patch.manufacturer = "Watlow";
-  }
-  if (!current.machine.trim() && /\bmolding\s+press\b/i.test(text)) {
-    patch.machine = "Molding press";
-  }
-  if (
-    /\bworn\s+off|unreadable|can['’]?t\s+read\s+(?:the\s+)?part\b/i.test(text) &&
-    !current.partNumber.trim()
-  ) {
-    patch.partNumberUnknown = true;
-  }
-  if (
-    !current.earlierOrderRef.trim() &&
-    /\blast\s+year|last\s+time|previous\s+order\b/i.test(text)
-  ) {
-    patch.earlierOrderRef = "Previous order referenced by customer";
-  }
-  const voltMatch = text.match(/\b(\d{2,4})\s*v(?:ac|dc|olts?)?\b/i);
-  if (voltMatch && !current.voltage) {
-    const uncertain =
-      /\b(?:i\s+think|think|thought|probably|maybe|not\s+sure|believe|guess)\b/i.test(
-        text,
-      );
-    patch.voltage = {
-      value: `${voltMatch[1]} V`,
-      provenance: uncertain ? "customer_uncertain" : "customer_provided",
-      ...(uncertain
-        ? { note: `Customer indicated ${voltMatch[1]} V (uncertain)` }
-        : {}),
-    };
-  }
-  return patch;
-}
 function parseJsonRecord(raw: unknown): Record<string, unknown> | null {
   if (!raw) return null;
   if (typeof raw === "object" && !Array.isArray(raw)) {
@@ -839,6 +773,7 @@ function CustomerTranscript({
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const followRef = useRef(true);
   const wasRunningRef = useRef(false);
+  const sendingRef = useRef(false);
 
   useEffect(() => {
     if (wasRunningRef.current && !isRunning) {
@@ -850,7 +785,14 @@ function CustomerTranscript({
   const sendMessage = useCallback(
     (value: string) => {
       const trimmed = value.trim();
-      if (!trimmed || isRunning || draft.status === "submitted") return;
+      if (
+        !trimmed ||
+        isRunning ||
+        sendingRef.current ||
+        draft.status === "submitted"
+      ) {
+        return;
+      }
       if (historyError) {
         reportSendBlocked(
           hasEarlierMessages
@@ -863,13 +805,22 @@ function CustomerTranscript({
       followRef.current = true;
       recordAttemptedSend(trimmed);
       setComposerText("");
-      // Preserve the customer's first wording and baseline clues immediately in the shared draft.
+      sendingRef.current = true;
+      // Persist baseline first-message clues before launching the run so the server
+      // and update_request_draft always see the grounded saved draft.
       const quickClues = extractFirstMessageClues(trimmed, draft);
-      if (Object.keys(quickClues).length > 0) {
-        void onPatchDraft(quickClues);
-      }
-      onSubmitMessage(trimmed);
-      inputRef.current?.focus();
+      const launch = async () => {
+        try {
+          if (Object.keys(quickClues).length > 0) {
+            await onPatchDraft(quickClues).catch(() => null);
+          }
+          onSubmitMessage(trimmed);
+          inputRef.current?.focus();
+        } finally {
+          sendingRef.current = false;
+        }
+      };
+      void launch();
     },
     [
       isRunning,
@@ -1202,6 +1153,7 @@ function CustomerAgentSurface({
     draft,
     hasEarlierMessages = false,
     isAuthenticatedCustomer = false,
+    sandboxActive = false,
     onPatchDraft,
     onRefreshDraft,
     onOpenControl,
@@ -1300,28 +1252,66 @@ function CustomerAgentSurface({
         "Submit quote request",
         "Your request",
         "Details",
+        ...(sandboxActive ? ["Browse Parts"] : []),
       ],
     }),
-    [draft],
+    [draft, sandboxActive],
   );
 
   useAgentContext({
     description: isAuthenticatedCustomer
-      ? "Customer quote request draft for a verified signed-in customer. Always use the latest quantity and fields from currentDraft — the customer may have edited the form directly. When the customer references a prior request, call lookup_customer_requests to check ONLY their own saved requests, cite the reference and source link, distinguish requested items from completed purchases, and preserve uncertain specs. Never quote prices or submit on behalf of the customer."
-      : "Customer quote request draft (guest session — not signed in). Always use the latest quantity and fields from currentDraft — the customer may have edited the form directly. Never claim to have found prior orders or pricing; record any mention of an earlier order as a clue for our team. Never submit on behalf of the customer.",
+      ? "Customer quote request draft for a verified signed-in customer. Always use the latest quantity and fields from currentDraft — the customer may have edited the form directly. Stay grounded in the current request; phrases like 'my draft', 'order two', and 'Browse Parts' are NOT requests to look up history. Only use lookup_customer_requests when the customer explicitly asks about a prior saved quote request. Never quote prices or submit on behalf of the customer."
+      : "Customer quote request draft (guest session — not signed in). Always use the latest quantity and fields from currentDraft — the customer may have edited the form directly. Stay grounded in the current product and brand the customer named. Phrases like 'my draft', 'order two', and 'Browse Parts' are NOT prior-order references. Never claim to have found prior orders or pricing, and never submit on behalf of the customer.",
     value: customerContext,
   });
+
+  const getCurrentTurnHistoryItems = useCallback((): ClientCustomerHistoryItem[] => {
+    const msgs = Array.isArray(agent.messages) ? agent.messages : [];
+    let lastUserIdx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const turnMsgs = lastUserIdx >= 0 ? msgs.slice(lastUserIdx + 1) : [];
+    const historyToolCallIds = new Set<string>();
+    for (const m of turnMsgs) {
+      if (m.role === "assistant" && Array.isArray(m.toolCalls)) {
+        for (const tc of m.toolCalls) {
+          if (tc.id && tc.function?.name === "lookup_customer_requests") {
+            historyToolCallIds.add(tc.id);
+          }
+        }
+      }
+    }
+    const items: ClientCustomerHistoryItem[] = [];
+    for (const m of turnMsgs) {
+      if (
+        m.role === "tool" &&
+        typeof m.toolCallId === "string" &&
+        historyToolCallIds.has(m.toolCallId)
+      ) {
+        const parsed = parseCustomerHistoryResult(m.content);
+        if (parsed?.results?.length) {
+          items.push(...parsed.results);
+        }
+      }
+    }
+    return items;
+  }, [agent]);
 
   useFrontendTool(
     {
       agentId: CUSTOMER_AGENT_ID,
       name: "update_request_draft",
       description:
-        "Save details the customer explicitly supplied (or confirmed from their own saved request) into the shared quote request draft so 'Your request' and the form stay in sync. Preserve uncertain clues with certainty='uncertain' (for example 'I think they were 240V' or an uncertain spec carried from a prior saved request), and certainty='unknown' when the customer says 'I’m not sure'. Omit any field not stated — NEVER invent placeholder contactName, contactEmail, or company values.",
+        "Save details the customer explicitly supplied (or confirmed from their own saved request) into the shared quote request draft so 'Your request' and the form stay in sync. Preserve uncertain clues with certainty='uncertain' (for example 'I think they were 240V' or an uncertain spec carried from a prior saved request), and certainty='unknown' when the customer says 'I’m not sure'. Omit any field not stated — NEVER invent placeholder contactName, contactEmail, or company values, NEVER change manufacturer to a brand the customer did not name, and NEVER set earlierOrderRef from phrases like 'my draft', 'order two', or 'Browse Parts'.",
       parameters: updateDraftParamsSchema,
       handler: async (args: UpdateDraftArgs) => {
         const patch: CustomerDraftPatch = {};
         const applied: string[] = [];
+        const rejected: string[] = [];
 
         const isPlaceholder = (val: string) =>
           /^(?:customer|unknown|n\/a|none|tbd|your name|customer company|company name|customer@example\.com|user@example\.com|email@example\.com|you@company\.com)$/i.test(
@@ -1329,6 +1319,23 @@ function CustomerAgentSurface({
           );
 
         const cur = draftRef.current;
+        const latestMsg = lastCustomerMessageRef.current;
+        const historyItems = getCurrentTurnHistoryItems();
+        const historyManufacturers = historyItems
+          .map((item) => item.manufacturer)
+          .filter(Boolean);
+        const historyReferences = historyItems
+          .map((item) => item.reference)
+          .filter(Boolean);
+        const historyParts = historyItems
+          .flatMap((item) => [
+            item.confirmedPartNumber ?? "",
+            item.requestedPartNumber ?? "",
+          ])
+          .filter(Boolean);
+        const hasHistoryLength = historyItems.some((item) =>
+          item.specs?.some((s) => s.label.toLowerCase() === "length"),
+        );
 
         if (args.description !== undefined && args.description.trim()) {
           const incomingDesc = args.description.trim();
@@ -1348,25 +1355,35 @@ function CustomerAgentSurface({
           args.manufacturer.trim().toLowerCase() !==
             cur.manufacturer.trim().toLowerCase()
         ) {
-          patch.manufacturer = args.manufacturer.trim();
-          applied.push(`Manufacturer: ${args.manufacturer.trim()}`);
+          if (
+            isManufacturerSupportedByTurn({
+              proposedManufacturer: args.manufacturer.trim(),
+              latestUserText: latestMsg,
+              historyManufacturers,
+            })
+          ) {
+            patch.manufacturer = args.manufacturer.trim();
+            applied.push(`Manufacturer: ${args.manufacturer.trim()}`);
+          } else {
+            rejected.push(
+              `manufacturer (${args.manufacturer.trim()} was not stated by the customer)`,
+            );
+          }
         }
         if (
           args.partNumber !== undefined &&
           args.partNumber.trim() &&
           args.partNumber.trim() !== cur.partNumber.trim()
         ) {
-          // Only save a model-extracted partNumber when the customer actually stated it in their message.
-          const normPart = args.partNumber
-            .trim()
-            .toUpperCase()
-            .replace(/[^A-Z0-9]+/g, "");
-          const normMsg = lastCustomerMessageRef.current
-            .toUpperCase()
-            .replace(/[^A-Z0-9]+/g, "");
-          if (normPart.length >= 3 && normMsg.includes(normPart)) {
-            patch.partNumber = args.partNumber.trim();
-            applied.push(`Part number: ${args.partNumber.trim()}`);
+          // Only save a model-extracted partNumber when the customer actually stated it in their message,
+          // preserving the exact SKU punctuation (including slashes and hyphens).
+          const exactMatch = matchExactPartNumberInText(
+            latestMsg,
+            args.partNumber.trim(),
+          );
+          if (exactMatch && exactMatch !== cur.partNumber.trim()) {
+            patch.partNumber = exactMatch;
+            applied.push(`Part number: ${exactMatch}`);
           }
         }
         if (
@@ -1389,22 +1406,40 @@ function CustomerAgentSurface({
         if (args.quantity !== undefined) {
           // Guard against the model re-sending an older quantity from an earlier turn
           // and reverting a manual edit the customer made in the form.
-          const latestMsg = lastCustomerMessageRef.current;
           const strippedSpecs = latestMsg
-            .replace(/\b\d+(?:\.\d+)?\s*(?:v(?:ac|dc)?|volts?|w|watts?|kw|-?inch(?:es)?|-?in\b|mm|cm)\b/gi, "")
-            .replace(/\b[A-Z]\d[A-Z0-9-]{3,}\b/g, "");
+            .replace(
+              /\b\d+(?:\.\d+)?\s*(?:v(?:ac|dc)?|volts?|w|watts?|kw|-?inch(?:es)?|-?in\b|mm|cm)\b/gi,
+              "",
+            )
+            .replace(
+              /(?<![A-Za-z0-9/.-])(?=[A-Za-z0-9/.-]*[A-Za-z])(?=[A-Za-z0-9/.-]*\d)[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)+(?![A-Za-z0-9/.-])/g,
+              "",
+            )
+            .replace(/\b[A-Z]{1,6}\d[A-Z0-9-]{2,}\b/g, "");
           const mentionsQuantityInLatestTurn =
             /\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozen)\b/i.test(
               strippedSpecs,
             );
-          if (mentionsQuantityInLatestTurn) {
+          const fromHistoryLookup =
+            historyItems.length > 0 && cur.quantity === 1;
+          if (
+            (mentionsQuantityInLatestTurn || fromHistoryLookup) &&
+            args.quantity !== cur.quantity
+          ) {
             patch.quantity = args.quantity;
             applied.push(`Quantity: ${args.quantity}`);
           }
         }
+        const customerStatedUnknown =
+          /\b(?:not\s+sure|unsure|don['’]?t\s+know|unknown|no\s+idea|can['’]?t\s+tell)\b/i.test(
+            latestMsg,
+          );
         const volt = toTrackedField(args.voltage);
         if (
           volt &&
+          (volt.provenance !== "unknown" ||
+            customerStatedUnknown ||
+            historyItems.length > 0) &&
           (volt.value !== cur.voltage?.value ||
             volt.provenance !== cur.voltage?.provenance)
         ) {
@@ -1414,7 +1449,12 @@ function CustomerAgentSurface({
           );
         }
         const watt = toTrackedField(args.wattage);
-        if (watt) {
+        if (
+          watt &&
+          (watt.provenance !== "unknown" ||
+            customerStatedUnknown ||
+            historyItems.length > 0)
+        ) {
           patch.wattage = watt;
           applied.push(
             `Wattage: ${watt.value}${watt.provenance === "customer_uncertain" ? " (uncertain clue)" : ""}`,
@@ -1423,36 +1463,51 @@ function CustomerAgentSurface({
         const lenRaw = toTrackedField(args.length);
         const unitForPatch = args.dimensionsUnit ?? cur.dimensionsUnit;
         if (lenRaw) {
-          const normalizedLen = normalizeTrackedMeasurement(
-            lenRaw,
-            unitForPatch,
-          );
-          patch.lengthValue = normalizedLen;
-          applied.push(
-            normalizedLen.provenance === "unknown"
-              ? "Length: Unknown (team to verify)"
-              : `Length: ${formatMeasurement(normalizedLen)}${normalizedLen.provenance === "customer_uncertain" ? " (uncertain clue)" : ""}`,
-          );
-          if (normalizedLen.provenance === "unknown") {
-            patch.suggestedCatalogPart = null;
-            patch.customerSelection = {
-              kind: "withdrawal",
-              part: null,
-              lengthIn: null,
-              wording:
-                lastCustomerMessageRef.current.trim() ||
-                normalizedLen.note ||
-                "Customer not sure of heater length",
-              source: "Customer chat",
-              recordedAt: new Date().toISOString(),
-            };
+          if (
+            isLengthUpdateSupportedByTurn({
+              latestUserText: latestMsg,
+              currentDraft: cur,
+              hasHistoryLength,
+            })
+          ) {
+            const normalizedLen = normalizeTrackedMeasurement(
+              lenRaw,
+              unitForPatch,
+            );
+            patch.lengthValue = normalizedLen;
+            applied.push(
+              normalizedLen.provenance === "unknown"
+                ? "Length: Unknown (team to verify)"
+                : `Length: ${formatMeasurement(normalizedLen)}${normalizedLen.provenance === "customer_uncertain" ? " (uncertain clue)" : ""}`,
+            );
+            if (normalizedLen.provenance === "unknown") {
+              patch.suggestedCatalogPart = null;
+              patch.customerSelection = {
+                kind: "withdrawal",
+                part: null,
+                lengthIn: null,
+                wording:
+                  lastCustomerMessageRef.current.trim() ||
+                  normalizedLen.note ||
+                  "Customer not sure of heater length",
+                source: "Customer chat",
+                recordedAt: new Date().toISOString(),
+              };
+            }
+          } else {
+            rejected.push("length (not stated for this non-Watlow item)");
           }
           // Rule A: never convert a model-supplied suggestedCatalogPart + length
           // into a customerSelection. Explicit customer choice must come from a real
           // customer action (catalog button click, accepted OCR, or manual part entry).
         }
         const diaRaw = toTrackedField(args.diameter);
-        if (diaRaw) {
+        if (
+          diaRaw &&
+          (diaRaw.provenance !== "unknown" ||
+            customerStatedUnknown ||
+            historyItems.length > 0)
+        ) {
           const normalizedDia = normalizeTrackedMeasurement(
             diaRaw,
             unitForPatch,
@@ -1468,8 +1523,20 @@ function CustomerAgentSurface({
           args.earlierOrderRef.trim() &&
           args.earlierOrderRef.trim() !== cur.earlierOrderRef.trim()
         ) {
-          patch.earlierOrderRef = args.earlierOrderRef.trim();
-          applied.push(`Earlier order reference noted for team`);
+          if (
+            isEarlierOrderRefSupportedByTurn({
+              proposedRef: args.earlierOrderRef.trim(),
+              latestUserText: latestMsg,
+              historyReferences,
+            })
+          ) {
+            patch.earlierOrderRef = args.earlierOrderRef.trim();
+            applied.push(`Earlier order reference noted for team`);
+          } else {
+            rejected.push(
+              `earlierOrderRef (${args.earlierOrderRef.trim()} is not a customer-supplied prior order reference)`,
+            );
+          }
         }
         if (args.neededByDate !== undefined && args.neededByDate.trim()) {
           if (/^\d{4}-\d{2}-\d{2}$/.test(args.neededByDate.trim())) {
@@ -1518,7 +1585,20 @@ function CustomerAgentSurface({
           patch.additionalItemsNote = args.additionalItemsNote.trim();
         }
         if (args.suggestedCatalogPart !== undefined) {
-          patch.suggestedCatalogPart = args.suggestedCatalogPart;
+          if (
+            isWatlowCatalogSuggestionAllowed({
+              latestUserText: latestMsg,
+              currentDraft: cur,
+              historyParts,
+              proposedPart: args.suggestedCatalogPart,
+            })
+          ) {
+            patch.suggestedCatalogPart = args.suggestedCatalogPart;
+          } else {
+            rejected.push(
+              `suggestedCatalogPart (${args.suggestedCatalogPart} does not apply to this request)`,
+            );
+          }
         }
         if (args.unresolvedItemsToAdd?.length) {
           patch.unresolvedItems = [
@@ -1533,8 +1613,14 @@ function CustomerAgentSurface({
           return {
             saved: true,
             applied: [],
+            ...(rejected.length > 0 ? { rejected } : {}),
             currentQuantity: draftRef.current.quantity,
-            note: `No fields changed. Authoritative quantity is ${draftRef.current.quantity}.`,
+            currentManufacturer: draftRef.current.manufacturer,
+            currentPartNumber: draftRef.current.partNumber,
+            note:
+              rejected.length > 0
+                ? `Ignored unsupported field(s): ${rejected.join("; ")}. Authoritative draft has manufacturer=${draftRef.current.manufacturer || "none"}, partNumber=${draftRef.current.partNumber || "none"}, quantity=${draftRef.current.quantity}.`
+                : `No fields changed. Authoritative quantity is ${draftRef.current.quantity}.`,
           };
         }
 
@@ -1542,14 +1628,18 @@ function CustomerAgentSurface({
         return {
           saved: Boolean(updated),
           applied,
+          ...(rejected.length > 0 ? { rejected } : {}),
           currentQuantity: updated?.quantity ?? draftRef.current.quantity,
+          currentManufacturer:
+            updated?.manufacturer ?? draftRef.current.manufacturer,
+          currentPartNumber: updated?.partNumber ?? draftRef.current.partNumber,
         };
       },
       render: ({ status, result }) => (
         <DraftUpdatedInlineCard status={status} result={result} />
       ),
     },
-    [onPatchDraft],
+    [onPatchDraft, getCurrentTurnHistoryItems],
   );
 
   useFrontendTool(
