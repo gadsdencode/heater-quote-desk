@@ -3,7 +3,7 @@ import type { NextConfig } from "next";
 const extractionAssets = [
   "./node_modules/pdf-parse/dist/worker/pdf.worker.mjs",
   "./node_modules/@tesseract.js-data/eng/4.0.0/eng.traineddata.gz",
-  "./node_modules/tesseract.js-core/*-lstm.wasm",
+  "./node_modules/tesseract.js-core/*.wasm",
 ];
 const config: NextConfig = {
   devIndicators: false,
