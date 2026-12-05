@@ -3,6 +3,7 @@ node_modules/
 .env*
 !.env.example
 .quote-desk/
+.quote-desk-sandbox/
 playwright-report/
 test-results/
 *.tsbuildinfo

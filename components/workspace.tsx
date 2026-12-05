@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import {
@@ -22,6 +22,7 @@ import {
   LogOut,
   Mail,
   MessageSquare,
+  PackageCheck,
   Paperclip,
   PencilLine,
   Phone,
@@ -31,10 +32,14 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { Button } from "./ui/button";
+import { DemoTourCard, DemoTourTrigger, type DemoTourStep } from "./demo-tour";
 import { Dialog } from "./dialog";
 import { Intake } from "./intake";
+import { IntakeTriageSummary } from "./intake-triage";
 import { RecordImport } from "./records";
+import { SandboxOwnerOrders } from "./sandbox-owner-orders";
 import { BrandMark } from "./shared/quote-ui";
+import type { LocalPurchaseOrder } from "@/lib/sandbox/delivery";
 import { api, readableDate, type Workspace } from "@/lib/client";
 import { signOutAllApi } from "@/lib/customer-client";
 import {
@@ -213,6 +218,8 @@ function Dossier({
           ))}
         </dl>
 
+        <IntakeTriageSummary quote={q} decision={decision} />
+
         {!q.confirmed && decision.conflict && (
           <div className="dossier-conflict" role="alert">
             <AlertTriangle size={14} />
@@ -357,16 +364,26 @@ function Dossier({
 export function WorkspaceView({
   initial,
   ownerEmail,
+  sandboxActive = false,
+  initialSandboxOrders = [],
 }: {
   initial: Workspace;
   ownerEmail?: string;
+  sandboxActive?: boolean;
+  initialSandboxOrders?: LocalPurchaseOrder[];
 }) {
   const [signingOut, setSigningOut] = useState(false);
+  const [ownerTourOpen, setOwnerTourOpen] = useState(false);
+  const [ownerTourStep, setOwnerTourStep] = useState(0);
+  const [sandboxOrderCount, setSandboxOrderCount] = useState(
+    initialSandboxOrders.length,
+  );
+  const ownerTourTriggerRef = useRef<HTMLButtonElement>(null);
   const [data, setData] = useState(initial),
     [id, setId] = useState(initial.quotes[0].id),
-    [tab, setTab] = useState<"Workbench" | "Quote queue" | "Source library">(
-      "Workbench",
-    );
+    [tab, setTab] = useState<
+      "Workbench" | "Quote queue" | "Source library" | "Demo orders"
+    >("Workbench");
   const [minimized, setMinimized] = useState(false),
     [panel, setPanel] = useState<Panel>(null),
     [busy, setBusy] = useState(false),
@@ -552,6 +569,92 @@ export function WorkspaceView({
     onShowDraft: showDraft,
   };
 
+  const ownerTourId = "owner-demo-tour";
+  const closeOwnerTour = () => {
+    setOwnerTourOpen(false);
+    requestAnimationFrame(() => {
+      ownerTourTriggerRef.current?.focus({ preventScroll: true });
+    });
+  };
+
+  const ownerTourSteps: DemoTourStep[] = [
+    {
+      id: "quote-queue",
+      title: "Review a quote request.",
+      body: "Open Quote queue to see what the customer sent and what needs checking.",
+      ...(tab === "Quote queue"
+        ? {
+            targetHint:
+              "You’re on Quote queue now. Tap any quote below to open it in Workbench.",
+          }
+        : {
+            targetHint: "Look for Quote queue in the top tabs.",
+            action: {
+              kind: "button",
+              label: "Open Quote queue",
+              onClick: () => {
+                setTab("Quote queue");
+                setQuery("");
+                setErr("");
+              },
+            },
+          }),
+    },
+    {
+      id: "demo-orders",
+      title: "Find a demo order.",
+      body: "Open Demo orders and search using the reference on the customer’s receipt.",
+      ...(tab === "Demo orders"
+        ? {
+            targetHint:
+              "You’re on Demo orders now. Use the search box below to find a customer reference.",
+          }
+        : {
+            targetHint: "Look for Demo orders in the top tabs.",
+            action: {
+              kind: "button",
+              label: "Open Demo orders",
+              onClick: () => {
+                setTab("Demo orders");
+                setQuery("");
+                setErr("");
+              },
+            },
+          }),
+    },
+    {
+      id: "check-po",
+      title: "Check the purchase order.",
+      body: "Open the order to see the part, shipping details, and test purchase order. Nothing is sent to MPI.",
+      ...(sandboxOrderCount === 0
+        ? {
+            unavailableNote:
+              "There are no demo orders yet. Go back to the customer site, open Browse Parts, and run a simulated payment to create one.",
+            action: {
+              kind: "link",
+              label: "Back to Customer Site",
+              href: "/request-quote",
+            },
+          }
+        : tab === "Demo orders"
+          ? {
+              targetHint:
+                "Tap any demo order below to inspect its part, shipping address, and TEST PO.",
+            }
+          : {
+              action: {
+                kind: "button",
+                label: "Open Demo orders",
+                onClick: () => {
+                  setTab("Demo orders");
+                  setQuery("");
+                  setErr("");
+                },
+              },
+            }),
+    },
+  ];
+
   return (
     <div className="app">
       <header className="appbar">
@@ -562,26 +665,41 @@ export function WorkspaceView({
           </span>
         </div>
         <nav aria-label="Workspace">
-          {(["Workbench", "Quote queue", "Source library"] as const).map(
-            (t, i) => {
-              const Icon = [Layers3, Inbox, Archive][i];
-              return (
-                <button
-                  type="button"
-                  className={t === tab ? "selected" : ""}
-                  key={t}
-                  onClick={() => {
-                    setTab(t);
-                    setQuery("");
-                    setErr("");
-                  }}
-                >
-                  <Icon size={16} />
-                  {t}
-                </button>
-              );
-            },
-          )}
+          {(
+            sandboxActive
+              ? (["Workbench", "Quote queue", "Source library", "Demo orders"] as const)
+              : (["Workbench", "Quote queue", "Source library"] as const)
+          ).map((t) => {
+            const Icon =
+              t === "Workbench"
+                ? Layers3
+                : t === "Quote queue"
+                  ? Inbox
+                  : t === "Source library"
+                    ? Archive
+                    : PackageCheck;
+            const tourHighlighted =
+              sandboxActive &&
+              ownerTourOpen &&
+              ((ownerTourStep === 0 && t === "Quote queue") ||
+                (ownerTourStep === 1 && t === "Demo orders"));
+            return (
+              <button
+                type="button"
+                className={t === tab ? "selected" : ""}
+                data-tour-highlighted={tourHighlighted ? "true" : undefined}
+                key={t}
+                onClick={() => {
+                  setTab(t);
+                  setQuery("");
+                  setErr("");
+                }}
+              >
+                <Icon size={16} />
+                {t}
+              </button>
+            );
+          })}
         </nav>
         <div className="bar-right">
           <Button
@@ -599,7 +717,7 @@ export function WorkspaceView({
           >
             <Link href="/request-quote">
               <ArrowLeftRight size={14} />
-              Customer view
+              {sandboxActive ? "Back to Customer Site" : "Customer view"}
             </Link>
           </Button>
           <Button
@@ -622,6 +740,47 @@ export function WorkspaceView({
         </div>
       </header>
 
+      {sandboxActive && (
+        <div className="demo-mode-strip" data-demo-mode-banner="true" role="status">
+          <div className="demo-mode-copy">
+            <span className="demo-mode-pill">Demo mode</span>
+            <span>
+              Local sandbox active — Demo orders are recorded locally and never sent to MPI.
+            </span>
+          </div>
+          <DemoTourTrigger
+            label="Owner tour"
+            open={ownerTourOpen}
+            controlsId={ownerTourId}
+            triggerRef={ownerTourTriggerRef}
+            tourRole="owner"
+            onToggle={() => {
+              if (ownerTourOpen) {
+                closeOwnerTour();
+              } else {
+                setOwnerTourStep(0);
+                setOwnerTourOpen(true);
+              }
+            }}
+          />
+        </div>
+      )}
+
+      {sandboxActive && ownerTourOpen && (
+        <div className="demo-tour-slot">
+          <DemoTourCard
+            id={ownerTourId}
+            roleName="Owner tour"
+            tourRole="owner"
+            open={ownerTourOpen}
+            stepIndex={ownerTourStep}
+            steps={ownerTourSteps}
+            onStepChange={setOwnerTourStep}
+            onClose={closeOwnerTour}
+          />
+        </div>
+      )}
+
       <main className="shell">
         {err && !panel && (
           <p className="error" role="alert">
@@ -629,7 +788,12 @@ export function WorkspaceView({
           </p>
         )}
 
-        {tab === "Workbench" ? (
+        {tab === "Demo orders" && sandboxActive ? (
+          <SandboxOwnerOrders
+            initialOrders={initialSandboxOrders}
+            onOrdersCountChange={setSandboxOrderCount}
+          />
+        ) : tab === "Workbench" ? (
           <div className="workbench-wrap">
             <div
               className={"workbench-board" + (minimized ? " minimized" : "")}

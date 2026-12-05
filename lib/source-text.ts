@@ -1,5 +1,6 @@
 import "server-only";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Problem } from "./store";
 
 function ensurePdfDomPolyfills() {
@@ -96,6 +97,9 @@ export async function readSourceText(source: {
     if (source.mime !== "application/pdf") return await readImage(source.bytes);
     ensurePdfDomPolyfills();
     const { PDFParse } = await import("pdf-parse");
+    PDFParse.setWorker(pathToFileURL(join(
+      process.cwd(), "node_modules", "pdf-parse", "dist", "worker", "pdf.worker.mjs",
+    )).href);
     const pdf = new PDFParse({ data: Uint8Array.from(source.bytes) });
     try {
       const document = await pdf.getText();

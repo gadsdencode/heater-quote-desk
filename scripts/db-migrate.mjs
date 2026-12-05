@@ -138,8 +138,40 @@ function createCompatSqliteDialect(database) {
   };
 }
 
-const pgUrl =
-  process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || "";
+const previewMode =
+  process.argv.includes("--preview-sandbox") ||
+  process.env.SANDBOX_PREVIEW_MODE?.trim() === "1";
+
+function resolveMigrationPgUrl() {
+  if (previewMode) {
+    const previewUrl = process.env.SANDBOX_PREVIEW_DATABASE_URL?.trim() || "";
+    const prodA = process.env.DATABASE_URL?.trim() || "";
+    const prodB = process.env.POSTGRES_URL?.trim() || "";
+    if (!previewUrl) {
+      throw new Error(
+        "SANDBOX_PREVIEW_DATABASE_URL is required when running preview sandbox migrations.",
+      );
+    }
+    if (previewUrl === prodA || previewUrl === prodB) {
+      throw new Error(
+        "Refusing to run preview sandbox migrations: SANDBOX_PREVIEW_DATABASE_URL matches DATABASE_URL or POSTGRES_URL.",
+      );
+    }
+    return previewUrl;
+  }
+  return process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || "";
+}
+
+function safeDbLabel(url) {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.hostname}/${parsed.pathname.replace(/^\/+/, "")}`;
+  } catch {
+    return "postgres";
+  }
+}
+
+const pgUrl = resolveMigrationPgUrl();
 
 async function runAppSchemaPostgres(pool) {
   const statements = [
@@ -245,6 +277,53 @@ async function runAppSchemaPostgres(pool) {
       created_at TEXT NOT NULL
     )`,
     `CREATE INDEX IF NOT EXISTS idx_rfq_claim_tokens_draft ON rfq_claim_tokens (draft_id, target_email)`,
+    `CREATE TABLE IF NOT EXISTS sandbox_quotes (
+      quote_id TEXT PRIMARY KEY,
+      internal_json TEXT NOT NULL,
+      idempotency_key TEXT,
+      body_hash TEXT,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_sandbox_quotes_idem
+      ON sandbox_quotes (idempotency_key) WHERE idempotency_key IS NOT NULL`,
+    `CREATE TABLE IF NOT EXISTS sandbox_checkouts (
+      checkout_id TEXT PRIMARY KEY,
+      quote_id TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      amount_cents INTEGER NOT NULL,
+      currency TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS sandbox_payment_events (
+      event_id TEXT PRIMARY KEY,
+      quote_id TEXT NOT NULL,
+      checkout_id TEXT,
+      source TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS sandbox_orders (
+      order_id TEXT PRIMARY KEY,
+      quote_id TEXT NOT NULL UNIQUE,
+      checkout_id TEXT,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS sandbox_pos (
+      po_number TEXT PRIMARY KEY,
+      order_id TEXT NOT NULL UNIQUE,
+      quote_id TEXT NOT NULL UNIQUE,
+      body_json TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS sandbox_runtime_holds (
+      sku TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL
+    )`,
   ];
   for (const sql of statements) {
     await pool.query(sql);
@@ -312,7 +391,7 @@ async function main() {
         await runMigrations();
       }
       console.log(
-        `Postgres migrations complete (Better Auth tables created: ${toBeCreated.length}, altered: ${toBeAdded.length}).`,
+        `Postgres migrations complete on ${safeDbLabel(pgUrl)} (Better Auth tables created: ${toBeCreated.length}, altered: ${toBeAdded.length}).`,
       );
     } finally {
       await pool.end();

@@ -460,7 +460,11 @@ export function generateRequestTitle(draft: Pick<
 
   const lowerDesc = desc.toLowerCase();
   let itemType = "";
-  if (/cartridge|firerod/.test(lowerDesc)) itemType = "cartridge heaters";
+  if (/melt\s+pressure\s+transmitter/.test(lowerDesc)) {
+    itemType = "melt pressure transmitters";
+  } else if (/pressure\s+transmitter|transmitter/.test(lowerDesc)) {
+    itemType = "pressure transmitters";
+  } else if (/cartridge|firerod/.test(lowerDesc)) itemType = "cartridge heaters";
   else if (/band heater/.test(lowerDesc)) itemType = "band heaters";
   else if (/strip heater/.test(lowerDesc)) itemType = "strip heaters";
   else if (/immersion/.test(lowerDesc)) itemType = "immersion heater";
@@ -1591,8 +1595,13 @@ export function searchPublicCatalog(
     .replace(/[^A-Z0-9]+/g, "");
   const mfgLower = (input.manufacturer ?? "").toLowerCase();
 
-  // If the customer explicitly asks for a different manufacturer (not Watlow), return no Watlow catalog hits.
-  if (mfgLower && !mfgLower.includes("watlow")) {
+  // If the customer explicitly asks for a different manufacturer (not Watlow) or a non-Watlow SKU, return no Watlow catalog hits.
+  if (
+    (mfgLower && !mfgLower.includes("watlow")) ||
+    /\bmpi\b/i.test(queryLower) ||
+    partClean.includes("MPI") ||
+    /^PT\d{3,}/.test(partClean)
+  ) {
     return {
       ok: true,
       candidates: [],
@@ -1603,9 +1612,9 @@ export function searchPublicCatalog(
     };
   }
 
-  // Subtype conflict: if customer explicitly asks for a non-cartridge type (e.g. band/immersion), don't show cartridge heaters.
+  // Subtype conflict: if customer explicitly asks for a non-cartridge or non-heater type (e.g. transmitter, band/immersion), don't show cartridge heaters.
   if (
-    /\b(?:band|strip|immersion|tubular|coil|radiant|duct|circulation|silicone|thermocouple)\b/i.test(
+    /\b(?:melt\s+pressure|pressure\s+transmitter|transmitter|transducer|sensor|rtd|controller|band|strip|immersion|tubular|coil|radiant|duct|circulation|silicone|thermocouple)\b/i.test(
       queryLower,
     ) &&
     !/\b(?:cartridge|firerod)\b/i.test(queryLower)

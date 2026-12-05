@@ -13,6 +13,7 @@ import {
   toCustomerSafeDraft,
 } from "@/lib/customer-rfq";
 import { checkPublicRateLimit, clientIpFromRequest } from "@/lib/rate-limit";
+import { assertSandboxIsolated, sandboxEnabled } from "@/lib/sandbox/access";
 import {
   chatThreadHasMessages,
   getCustomerLinkForDraft,
@@ -25,6 +26,7 @@ export const dynamic = "force-dynamic";
 export async function GET(req: Request) {
   try {
     publicGuard(req);
+    if (sandboxEnabled()) assertSandboxIsolated();
     const authUser = await getOptionalAuthUserFromHeaders(req.headers);
     const existing = await resolveCustomerSession(req, authUser);
     if (!existing) {
@@ -74,6 +76,7 @@ export async function GET(req: Request) {
 export async function PATCH(req: Request) {
   try {
     publicGuard(req);
+    if (sandboxEnabled()) assertSandboxIsolated();
     const session = await requireCustomerSession(req);
     checkPublicRateLimit({
       bucket: "rfq-draft-patch",
@@ -100,6 +103,7 @@ export async function PATCH(req: Request) {
 export async function POST(req: Request) {
   try {
     publicGuard(req);
+    if (sandboxEnabled()) assertSandboxIsolated();
     const authUser = await getOptionalAuthUserFromHeaders(req.headers);
     const session = await requireCustomerSession(req, authUser);
     checkPublicRateLimit({

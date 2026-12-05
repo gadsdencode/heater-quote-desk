@@ -140,9 +140,18 @@ export async function startAppProcess(options: {
   };
 
   // Avoid accidental production DB usage from ambient env unless explicitly passed.
+  // Empty strings stay set so Next.js does not refill them from .env.local.
   delete env.DATABASE_URL;
   delete env.POSTGRES_URL;
+  delete env.QUOTE_TEST_DATABASE_URL;
+  delete env.QUOTE_LIVE_AI_TEST;
   delete env.VERCEL;
+  env.DATABASE_URL = "";
+  env.POSTGRES_URL = "";
+  env.QUOTE_TEST_DATABASE_URL = "";
+  env.QUOTE_LIVE_AI_TEST = "";
+  env.QUOTE_SKIP_DOTENV = "1";
+  env.VERCEL = "";
 
   if (options.storage?.kind === "neon") {
     env.DATABASE_URL = options.storage.databaseUrl;

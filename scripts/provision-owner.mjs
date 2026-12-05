@@ -83,6 +83,7 @@ function parseArgs(argv) {
     name: process.env.OWNER_NAME || "Quote Desk Owner",
     password: process.env.OWNER_PASSWORD || "",
     promoteExisting: false,
+    previewSandbox: process.env.SANDBOX_PREVIEW_MODE?.trim() === "1",
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -90,10 +91,20 @@ function parseArgs(argv) {
     else if (arg === "--name" && argv[i + 1]) out.name = argv[++i];
     else if (arg === "--password" && argv[i + 1]) out.password = argv[++i];
     else if (arg === "--promote-existing") out.promoteExisting = true;
+    else if (arg === "--preview-sandbox") out.previewSandbox = true;
   }
   out.email = out.email.trim().toLowerCase();
   out.name = out.name.trim() || "Quote Desk Owner";
   return out;
+}
+
+function safeDbLabel(url) {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.hostname}/${parsed.pathname.replace(/^\/+/, "")}`;
+  } catch {
+    return "postgres";
+  }
 }
 
 function randomId() {
@@ -110,18 +121,33 @@ async function main() {
   }
 
   // Ensure schema migrations are applied first.
-  const migrateRes = spawnSync(
-    process.execPath,
-    [join(process.cwd(), "scripts", "db-migrate.mjs")],
-    { stdio: "inherit", env: process.env },
-  );
+  const migrateArgs = [join(process.cwd(), "scripts", "db-migrate.mjs")];
+  if (args.previewSandbox) migrateArgs.push("--preview-sandbox");
+  const migrateRes = spawnSync(process.execPath, migrateArgs, {
+    stdio: "inherit",
+    env: process.env,
+  });
   if (migrateRes.status !== 0) {
     process.exit(migrateRes.status ?? 1);
   }
 
   const now = new Date().toISOString();
-  const pgUrl =
-    process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || "";
+  let pgUrl = "";
+  if (args.previewSandbox) {
+    pgUrl = process.env.SANDBOX_PREVIEW_DATABASE_URL?.trim() || "";
+    const prodA = process.env.DATABASE_URL?.trim() || "";
+    const prodB = process.env.POSTGRES_URL?.trim() || "";
+    if (!pgUrl) {
+      console.error("SANDBOX_PREVIEW_DATABASE_URL is required with --preview-sandbox.");
+      process.exit(1);
+    }
+    if (pgUrl === prodA || pgUrl === prodB) {
+      console.error("Refusing to provision preview owner: SANDBOX_PREVIEW_DATABASE_URL matches production DB.");
+      process.exit(1);
+    }
+  } else {
+    pgUrl = process.env.DATABASE_URL?.trim() || process.env.POSTGRES_URL?.trim() || "";
+  }
 
   if (pgUrl) {
     const pool = new Pool({ connectionString: pgUrl, max: 3 });
@@ -163,7 +189,7 @@ async function main() {
             );
           }
         }
-        console.log(`Owner account ready (Postgres): ${args.email} (id=${user.id})`);
+        console.log(`Owner account ready (Postgres ${safeDbLabel(pgUrl)}): ${args.email} (id=${user.id})`);
         return;
       }
 
@@ -188,7 +214,7 @@ async function main() {
         'INSERT INTO "account" (id, "accountId", "providerId", "userId", password, "createdAt", "updatedAt") VALUES ($1,$2,$3,$4,$5,$6,$7)',
         [randomId(), userId, "credential", userId, hashed, now, now],
       );
-      console.log(`Provisioned verified owner (Postgres): ${args.email} (id=${userId})`);
+      console.log(`Provisioned verified owner (Postgres ${safeDbLabel(pgUrl)}): ${args.email} (id=${userId})`);
     } finally {
       await pool.end();
     }

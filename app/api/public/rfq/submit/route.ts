@@ -7,6 +7,7 @@ import {
   toCustomerSafeDraft,
 } from "@/lib/customer-rfq";
 import { checkPublicRateLimit, clientIpFromRequest } from "@/lib/rate-limit";
+import { assertSandboxIsolated, sandboxEnabled } from "@/lib/sandbox/access";
 import { submitCustomerDraft } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
@@ -14,6 +15,9 @@ export const dynamic = "force-dynamic";
 export async function POST(req: Request) {
   try {
     publicGuard(req);
+    if (sandboxEnabled()) {
+      assertSandboxIsolated();
+    }
     const authUser = await getOptionalAuthUserFromHeaders(req.headers);
     const session = await requireCustomerSession(req, authUser);
     checkPublicRateLimit({

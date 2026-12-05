@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { headers } from "next/headers";
+import { cookies, headers } from "next/headers";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { allowedHost } from "@/lib/http";
@@ -8,6 +8,9 @@ import { modelLabel, modelServer } from "@/lib/model-server";
 import { quotes, records } from "@/lib/store";
 import { account, outlookConfigured } from "@/lib/outlook";
 import { WorkspaceView } from "@/components/workspace";
+import { SANDBOX_COOKIE, isSandboxUnlockedSession } from "@/lib/sandbox/access";
+import { ownerPurchaseOrders } from "@/lib/sandbox/service";
+import type { LocalPurchaseOrder } from "@/lib/sandbox/delivery";
 
 export const dynamic = "force-dynamic";
 
@@ -68,10 +71,18 @@ export default async function OwnerPage() {
     return <main>Open this workspace on localhost.</main>;
   }
 
-  const [quoteList, recordList, acct] = await Promise.all([
+  const sandboxUnlocked = isSandboxUnlockedSession(
+    (await cookies()).get(SANDBOX_COOKIE)?.value,
+    host,
+  );
+
+  const [quoteList, recordList, acct, sandboxOrders] = await Promise.all([
     quotes(),
     records(),
     account(),
+    sandboxUnlocked
+      ? ownerPurchaseOrders().catch((): LocalPurchaseOrder[] => [])
+      : Promise.resolve<LocalPurchaseOrder[]>([]),
   ]);
 
   return (
@@ -85,6 +96,8 @@ export default async function OwnerPage() {
         account: Boolean(acct),
       }}
       ownerEmail={access.user.email}
+      sandboxActive={sandboxUnlocked}
+      initialSandboxOrders={sandboxOrders}
     />
   );
 }

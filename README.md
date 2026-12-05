@@ -16,6 +16,8 @@ Open http://localhost:3000. The sample workflow works with empty AI settings. Fo
 
 The quote copilot and document reader both call the configured server’s Chat Completions endpoint. CopilotKit uses streamed tool calls to show candidate comparisons and confirmation cards. For a text-only gateway such as ICDU, set QUOTE_LLM_INPUT=text. Quote Desk reads PDF text and runs English OCR locally on photos and scanned pages, then sends the transcription to the model for field extraction. The owner verifies the fields against the original. Leave QUOTE_LLM_INPUT unset for a model that accepts native image and PDF attachments. [CopilotKit model configuration](https://docs.copilotkit.ai/model-selection)
 
+The hosted `demo1` sandbox uses the same server-side settings for both copilots and document extraction. Configure Vercel Preview with `QUOTE_LLM_BASE_URL=https://icdu-api.uterpi.com/v1`, the Mac mini's model ID in `QUOTE_MODEL`, its access token in `QUOTE_LLM_API_KEY`, and `QUOTE_LLM_INPUT=text`. The hosted sandbox accepts only the ICDU endpoint and requires its isolated preview database. Its health response reports model configuration. A completed chat turn verifies connectivity. Checkout and supplier purchase orders are simulated.
+
 The server is a single-owner local scaffold. It binds to loopback. Quotes, original uploaded files, reviewed records, and draft receipts are stored in SQLite under .quote-desk in this folder. Use QUOTE_DATA_DIR to change the directory. Back up the directory with the app stopped. Microsoft login sessions are in server memory and expire on restart.
 
 ## Try the molding-press request

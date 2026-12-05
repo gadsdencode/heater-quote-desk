@@ -6,6 +6,7 @@ import {
   toCustomerSafeDraft,
 } from "@/lib/customer-rfq";
 import { checkPublicRateLimit, clientIpFromRequest } from "@/lib/rate-limit";
+import { assertSandboxIsolated, sandboxEnabled } from "@/lib/sandbox/access";
 import { addCustomerDraftFile, Problem } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
@@ -50,6 +51,7 @@ function matchesFileSignature(mime: string, bytes: Uint8Array): boolean {
 export async function POST(req: Request) {
   try {
     publicGuard(req);
+    if (sandboxEnabled()) assertSandboxIsolated();
     const session = await requireCustomerSession(req);
     checkPublicRateLimit({
       bucket: "rfq-upload",

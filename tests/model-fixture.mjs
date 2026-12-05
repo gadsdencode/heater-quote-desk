@@ -8,6 +8,8 @@ const port = Number(process.env.PORT || 3188);
 let inferenceCalls = 0;
 let recordedRequests = [];
 let chunkDelayMs = 0;
+let extractOverride = null;
+let customerMisbehave = null;
 
 function sleepAbortable(ms, req) {
   if (ms <= 0) return Promise.resolve();
@@ -164,7 +166,9 @@ function extractCustomerContext(messages) {
 }
 
 function parseCustomerQuantity(text) {
-  const numMatch = text.match(/\b(\d+)\s+(?:more|units?|heaters?|pieces?|cartridge|watlow)\b/i);
+  const numMatch = text.match(
+    /\b(\d+)\s+(?:of\s+(?:those|these|the)\s+)?(?:more|units?|heaters?|pieces?|cartridge|watlow|mpi|melt|pressure|transmitters?|transducers?|sensors?)\b/i,
+  );
   if (numMatch) return Number(numMatch[1]);
   const words = {
     one: 1,
@@ -177,7 +181,7 @@ function parseCustomerQuantity(text) {
   for (const [word, num] of Object.entries(words)) {
     if (
       new RegExp(
-        `\\b(?:need|quote\\s+me|want|order|buy)\\s+${word}\\b|\\b${word}\\s+(?:more|units?|heaters?|watlow|cartridge)\\b`,
+        `\\b(?:need|quote\\s+me|want|order|buy|save)\\s+${word}\\b|\\b${word}\\s+(?:of\\s+(?:those|these|the)\\s+)?(?:more|units?|heaters?|watlow|cartridge|mpi|melt|pressure|transmitters?|transducers?|sensors?)\\b`,
         "i",
       ).test(text)
     ) {
@@ -212,7 +216,20 @@ function buildCustomerDraftUpdateArgs(text) {
   const qty = parseCustomerQuantity(text);
   if (qty !== null) args.quantity = qty;
 
-  if (/\bwatlow\b/i.test(text)) args.manufacturer = "Watlow";
+  if (/\bmpi\b/i.test(text)) args.manufacturer = "MPI";
+  else if (/\bwatlow\b/i.test(text)) args.manufacturer = "Watlow";
+
+  const skuMatch = text.match(
+    /\b(?:part(?:\s+number)?|p\/n|sku)\s*[:#-]?\s*([A-Z0-9][A-Z0-9./-]{3,})\b/i,
+  );
+  if (
+    skuMatch &&
+    /\d/.test(skuMatch[1]) &&
+    !/^Q-\d+/i.test(skuMatch[1])
+  ) {
+    args.partNumber = skuMatch[1].replace(/[.,;!?]+$/, "");
+  }
+
   if (/\bmolding\s+press\b/i.test(text)) args.machine = "Molding press";
   if (/\bworn\s+off|unreadable|can['’]?t\s+read\s+(?:the\s+)?part\b/i.test(text)) {
     args.partNumberUnknown = true;
@@ -264,11 +281,15 @@ function buildCustomerDraftUpdateArgs(text) {
   }
 
   if (
-    /\bcartridge|firerod\b/i.test(text) &&
+    /\bcartridge|firerod|transmitter|transducer|melt\s+pressure\b/i.test(text) &&
     text.length > 35 &&
     !/^it was the (?:4|6)-inch heater\.?$/i.test(text.trim())
   ) {
     args.description = text;
+  }
+
+  if (customerMisbehave && typeof customerMisbehave === "object") {
+    Object.assign(args, customerMisbehave);
   }
 
   return args;
@@ -455,6 +476,8 @@ const server = createServer(async (req, res) => {
     inferenceCalls = 0;
     recordedRequests = [];
     chunkDelayMs = 0;
+    extractOverride = null;
+    customerMisbehave = null;
     return void res
       .writeHead(200, { "Content-Type": "application/json" })
       .end(JSON.stringify({ ok: true }));
@@ -466,9 +489,22 @@ const server = createServer(async (req, res) => {
     if (typeof cfg.chunkDelayMs === "number" && cfg.chunkDelayMs >= 0) {
       chunkDelayMs = cfg.chunkDelayMs;
     }
+    if ("extractOverride" in cfg) {
+      extractOverride = cfg.extractOverride ?? null;
+    }
+    if ("customerMisbehave" in cfg) {
+      customerMisbehave = cfg.customerMisbehave ?? null;
+    }
     return void res
       .writeHead(200, { "Content-Type": "application/json" })
-      .end(JSON.stringify({ ok: true, chunkDelayMs }));
+      .end(
+        JSON.stringify({
+          ok: true,
+          chunkDelayMs,
+          extractOverride,
+          customerMisbehave,
+        }),
+      );
   }
   if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
     return void res.writeHead(404).end();
@@ -541,30 +577,81 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    if (
-      request.messages.some((m) => typeof m.content !== "string") ||
-      !context.includes("NLM-1041") ||
-      !context.includes("G4A87-L12")
-    ) {
+    if (request.messages.some((m) => typeof m.content !== "string")) {
       return void res
         .writeHead(400)
         .end("Expected locally transcribed source text.");
     }
-    const fields = {
-      customer: "Northline Molding",
-      manufacturer: "Watlow",
-      part: "G4A87-L12",
-      description: "Cartridge heater",
-      machine: "Molding press",
-      specs: "240 V",
-      reference: "NLM-1041",
-      date: "2025-11-06",
-      // A malformed model value should still resolve to the labeled historical price in the PDF.
-      lastPrice: "https://example.invalid/product",
-      quantity: "2",
-      title: "Molding press heaters",
-      notes: "",
-    };
+    const userText = request.messages
+      .filter((m) => m.role === "user")
+      .map((m) => messageText(m.content))
+      .join("\n");
+
+    let fields;
+    if (context.includes("NLM-1041") && context.includes("G4A87-L12")) {
+      fields = {
+        customer: "Northline Molding",
+        manufacturer: "Watlow",
+        part: "G4A87-L12",
+        description: "Cartridge heater",
+        machine: "Molding press",
+        specs: "240 V",
+        reference: "NLM-1041",
+        date: "2025-11-06",
+        // A malformed model value should still resolve to the labeled historical price in the PDF.
+        lastPrice: "https://example.invalid/product",
+        quantity: "2",
+        title: "Molding press heaters",
+        notes: "",
+      };
+    } else if (userText.trim()) {
+      const partMatch = userText.match(
+        /\b(G\d[A-Z]\d{2}-[A-Z0-9]+|PT\d{3,}[A-Z0-9./-]*|MPI-[A-Z0-9./-]+)\b/i,
+      );
+      const customerMatch = userText.match(
+        /^([A-Z][A-Za-z0-9 &.-]{2,48}?)\s+called\b/i,
+      );
+      const pressMatch = userText.match(/\b(press\s*#?\s*\d+)\b/i);
+      const specsBits = [];
+      const vMatch = userText.match(/\b(\d{2,4}\s*V(?:AC|DC)?)\b/i);
+      const wMatch = userText.match(/\b(\d{2,5}\s*W)\b/i);
+      if (vMatch) specsBits.push(vMatch[1]);
+      if (wMatch) specsBits.push(wMatch[1]);
+      fields = {
+        customer: customerMatch ? customerMatch[1].trim() : "",
+        manufacturer: /\bmpi\b/i.test(userText)
+          ? "MPI"
+          : /\bwatlow\b/i.test(userText)
+            ? "Watlow"
+            : "",
+        part: partMatch ? partMatch[1] : "",
+        description: /cartridge\s+heaters?/i.test(userText)
+          ? "Cartridge heaters"
+          : /transmitter/i.test(userText)
+            ? "Melt pressure transmitter"
+            : /heaters?/i.test(userText)
+              ? "Heater"
+              : "",
+        machine: pressMatch ? pressMatch[1] : "",
+        specs: specsBits.join(", "),
+        reference: "",
+        date: "",
+        lastPrice: "",
+        // Simulate live rehearsal failures unless overridden: blank for word counts, wrong "2" for press 2.
+        quantity: pressMatch && /\b3\b/.test(userText) ? "2" : "",
+        title: partMatch
+          ? `${/\bwatlow\b/i.test(userText) ? "Watlow " : ""}${partMatch[1]} cartridge heaters`
+          : "Phone quote request",
+        notes: userText,
+      };
+    } else {
+      return void res
+        .writeHead(400)
+        .end("Expected locally transcribed source text.");
+    }
+    if (extractOverride && typeof extractOverride === "object") {
+      Object.assign(fields, extractOverride);
+    }
     res.writeHead(200, { "Content-Type": "application/json" }).end(
       JSON.stringify({
         id: "extract",
@@ -591,7 +678,7 @@ const server = createServer(async (req, res) => {
     (t) => t.function?.name === "lookup_customer_requests",
   );
 
-  if (hasCustomerUpdateTool && hasPublicCatalogTool) {
+  if (hasCustomerUpdateTool) {
     const customerCtxPrecheck = extractCustomerContext(request.messages);
     const uploadedNames = (
       customerCtxPrecheck?.currentDraft?.attachments ?? []
@@ -665,7 +752,7 @@ const server = createServer(async (req, res) => {
 
     const isPastRequestPrompt =
       hasCustomerHistoryTool &&
-      /\b(?:from\s+my\b.*\brequest|my\s+(?:molding\s+press|previous|earlier|last|saved)\s+request|saved\s+requests?|quote\s+me\s+.*from\s+my|like\s+my\s+previous|Q-\d{4})\b/i.test(
+      /\b(?:from\s+my\b.*\b(?:request|quote)|(?:look\s*up|check|find|show)\s+my\s+(?:[\w-]+\s+){0,3}(?:request|quote)|my\s+(?:molding\s+press|previous|earlier|last|saved|mpi|watlow)\s+(?:[\w-]+\s+){0,3}(?:request|quote)|previous\s+(?:quote|request)|earlier\s+(?:quote|request)|saved\s+(?:requests?|quotes?)|quote\s+me\s+.*from\s+my|like\s+my\s+previous|Q-\d{4})\b/i.test(
         lastUserText,
       );
 
@@ -723,7 +810,11 @@ const server = createServer(async (req, res) => {
           ],
         });
         emitCustomer({}, "tool_calls");
-      } else if (/\bhow many\b|\bquantity\b|\bsummarize\b|\bconfirm my details\b/i.test(lastUserText)) {
+      } else if (
+        /\bhow many\b|\bconfirm my (?:quantity|details)\b|\bwhat(?:'s| is) my quantity\b|\bsummarize\b/i.test(
+          lastUserText,
+        )
+      ) {
         const voltNote = currentDraft.voltage?.value
           ? ` with ${currentDraft.voltage.value}${currentDraft.voltage.provenance === "customer_uncertain" ? " (marked uncertain)" : ""}`
           : "";
@@ -831,6 +922,7 @@ const server = createServer(async (req, res) => {
         emitCustomer({}, "stop");
       }
     } else if (
+      hasPublicCatalogTool &&
       toolMessagesInTurn.length === 1 &&
       calledTools.includes("update_request_draft") &&
       !calledTools.includes("lookup_public_catalog") &&
@@ -858,7 +950,22 @@ const server = createServer(async (req, res) => {
       });
       emitCustomer({}, "tool_calls");
     } else {
-      let reply = `I updated Your request (quantity ${liveQty}). When you’re ready, add your contact details in Enter details directly and open Review & submit.`;
+      const visibleControls = Array.isArray(customerCtx?.visibleControls)
+        ? customerCtx.visibleControls
+        : [];
+      const hasBrowseParts =
+        visibleControls.includes("Browse Parts") ||
+        /\bbrowse\s+parts\b/i.test(lastUserText);
+      const isMpiDraft =
+        String(currentDraft.manufacturer || "").toLowerCase() === "mpi" ||
+        /\bmpi\b|melt\s+pressure\s+transmitter/i.test(lastUserText);
+      const savedPart =
+        currentDraft.partNumber ||
+        lastUserText.match(/\b(PT\d{3,}[A-Z0-9./-]*)\b/i)?.[1] ||
+        "";
+      let reply = isMpiDraft
+        ? `I’ve added ${liveQty} MPI melt pressure transmitter${liveQty === 1 ? "" : "s"}${savedPart ? `, ${savedPart}` : ""}, to your request.${hasBrowseParts ? " You can check pricing in Browse Parts whenever you’re ready." : ""}`
+        : `I updated Your request (quantity ${liveQty}). When you’re ready, add your contact details in Enter details directly and open Review & submit.`;
       if (calledTools.includes("lookup_customer_requests")) {
         let parsedHist = null;
         try {

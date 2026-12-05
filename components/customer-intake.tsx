@@ -12,6 +12,7 @@ import {
   ExternalLink,
   FileText,
   HelpCircle,
+  Camera,
   Image as ImageIcon,
   Layers2,
   LogIn,
@@ -23,6 +24,7 @@ import {
   Plus,
   ScanText,
   Send,
+  ShoppingBag,
   Sparkles,
   Trash2,
   User,
@@ -30,6 +32,7 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { Button } from "./ui/button";
+import { DemoTourCard, DemoTourTrigger, type DemoTourStep } from "./demo-tour";
 import { Dialog } from "./dialog";
 import { ReceiptAccountOffer } from "./receipt-account-offer";
 import { BrandMark, SuggestionConfirmShell } from "./shared/quote-ui";
@@ -387,6 +390,7 @@ export function CustomerIntake({
   initialLinkedRequestId = null,
   initialHasEarlierMessages = false,
   publicIntakeOnly = false,
+  sandboxActive = false,
 }: {
   initialDraft: CustomerSafeDraft | null;
   initialAiAvailable: boolean;
@@ -394,6 +398,7 @@ export function CustomerIntake({
   initialLinkedRequestId?: string | null;
   initialHasEarlierMessages?: boolean;
   publicIntakeOnly?: boolean;
+  sandboxActive?: boolean;
 }) {
   const [draft, setDraft] = useState<CustomerSafeDraft | null>(initialDraft);
   const [aiAvailable, setAiAvailable] = useState<boolean>(initialAiAvailable);
@@ -415,10 +420,13 @@ export function CustomerIntake({
   const [extracting, setExtracting] = useState(false);
   const [err, setErr] = useState("");
   const [notice, setNotice] = useState("");
+  const [pendingRetryFiles, setPendingRetryFiles] = useState<File[]>([]);
   const [detailsSheetOpen, setDetailsSheetOpen] = useState(false);
   const [enlargedPhoto, setEnlargedPhoto] =
     useState<CustomerAttachment | null>(null);
   const [specsExpanded, setSpecsExpanded] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
+  const [tourStep, setTourStep] = useState(0);
 
   // Local text state for responsive typing synced smoothly to server draft.
   const [qtyText, setQtyText] = useState(String(initialDraft?.quantity ?? 1));
@@ -452,12 +460,16 @@ export function CustomerIntake({
   );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const photoCaptureRef = useRef<HTMLInputElement>(null);
+  const sendPhotoBtnRef = useRef<HTMLButtonElement>(null);
+  const tourTriggerRef = useRef<HTMLButtonElement>(null);
   const itemSectionRef = useRef<HTMLElement>(null);
   const contactSectionRef = useRef<HTMLElement>(null);
   const lengthInputFocusedRef = useRef(false);
   const diameterInputFocusedRef = useRef(false);
   const latestDraftRef = useRef<CustomerSafeDraft | null>(initialDraft);
   latestDraftRef.current = draft;
+  const handoffAppliedRef = useRef(false);
   const patchSeqRef = useRef(0);
   const patchQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const pendingPatchRef = useRef<CustomerDraftPatch>({});
@@ -534,6 +546,72 @@ export function CustomerIntake({
       syncLocalSpecInputs(initialDraft);
     }
   }, [initialDraft, refreshDraft, syncLocalSpecInputs]);
+
+  // Carry over held/custom/unknown part details from the unlocked MPI demo catalog.
+  useEffect(() => {
+    if (!sandboxActive || loading || !draft || handoffAppliedRef.current) return;
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("handoff") !== "sandbox") return;
+    handoffAppliedRef.current = true;
+
+    const sku = (params.get("sku") || "").trim().slice(0, 120);
+    const rawQty = Number.parseInt(params.get("qty") || "", 10);
+    const qty = Number.isFinite(rawQty) && rawQty >= 1 && rawQty <= 9999 ? rawQty : 1;
+    const descParam = (params.get("desc") || "").trim().slice(0, 400);
+    const reason = (params.get("reason") || "").trim();
+
+    const applyHandoff = async () => {
+      setBusy(true);
+      setErr("");
+      try {
+        let targetDraft = draft;
+        if (targetDraft.status === "submitted") {
+          const fresh = await startNewCustomerDraftApi();
+          targetDraft = fresh.draft;
+          setDraft(fresh.draft);
+          setLinkedRequestId(null);
+          setHasEarlierMessages(false);
+        }
+        const description = sku
+          ? `Requesting a quote for ${sku}${descParam ? ` (${descParam})` : ""}, quantity ${qty}.${reason === "held" ? " This part requires quoting desk review." : ""}`
+          : descParam
+            ? `Requesting a quote for: ${descParam} (Qty ${qty}).`
+            : `Requesting a quote for a custom or unlisted part (Qty ${qty}).`;
+        const patch: CustomerDraftPatch = {
+          quantity: qty,
+          description,
+          ...(sku
+            ? {
+                partNumber: sku,
+                partNumberUnknown: false,
+                manufacturer: /^MPI|^PT4625|^MP-CAB/i.test(sku) ? "MPI" : targetDraft.manufacturer,
+              }
+            : {
+                partNumberUnknown: true,
+              }),
+        };
+        const res = await patchCustomerDraftApi(patch);
+        latestDraftRef.current = res.draft;
+        setDraft(res.draft);
+        syncLocalSpecInputs(res.draft);
+        setView("details");
+        setNotice(
+          sku
+            ? `Carried over ${sku} (Qty ${qty}) from the MPI demo catalog. Add a photo or details below — demo requests stay local only.`
+            : `Carried over your part search (Qty ${qty}) from the MPI demo catalog. Add a photo or details below — demo requests stay local only.`,
+        );
+      } catch (e) {
+        setErr((e as Error).message || "Could not prefill details from the catalog.");
+      } finally {
+        setBusy(false);
+        try {
+          window.history.replaceState({}, "", window.location.pathname);
+        } catch {}
+      }
+    };
+    void applyHandoff();
+  }, [sandboxActive, loading, draft, syncLocalSpecInputs]);
 
   const patchDraft = useCallback(
     (patch: CustomerDraftPatch): Promise<CustomerSafeDraft | null> => {
@@ -635,6 +713,11 @@ export function CustomerIntake({
     fileInputRef.current?.click();
   }, []);
 
+  const openPartPhoto = useCallback(() => {
+    setDetailsSheetOpen(false);
+    photoCaptureRef.current?.click();
+  }, []);
+
   const openFormSection = useCallback((section: "item" | "contact" = "item") => {
     setDetailsSheetOpen(false);
     setView("details");
@@ -671,33 +754,53 @@ export function CustomerIntake({
     [openAttachmentPicker, openFormSection],
   );
 
-  async function handleFilesSelected(e: React.ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.target.files || []);
-    e.target.value = "";
+  async function uploadSelectedFiles(files: File[]) {
     if (!files.length) return;
     setBusy(true);
     setErr("");
     setNotice("");
+    const failed: File[] = [];
+    let firstError = "";
     try {
-      let latestDraft = draft;
+      await flushPendingPatch();
       for (const f of files) {
-        const res = await uploadCustomerFileApi(f);
-        latestDraft = res.draft;
+        try {
+          const res = await uploadCustomerFileApi(f);
+          setDraft(res.draft);
+          syncLocalSpecInputs(res.draft);
+        } catch (uploadErr) {
+          failed.push(f);
+          if (!firstError) {
+            firstError =
+              uploadErr instanceof Error && uploadErr.message.trim()
+                ? uploadErr.message
+                : "The photo did not upload.";
+          }
+        }
       }
-      if (latestDraft) {
-        setDraft(latestDraft);
-        syncLocalSpecInputs(latestDraft);
+      if (failed.length > 0) {
+        setPendingRetryFiles(failed);
+        setErr(
+          `${firstError} Your entered details are still on this request.`,
+        );
+      } else {
+        setPendingRetryFiles([]);
+        setNotice(
+          files.length === 1
+            ? `Attached ${files[0].name}.`
+            : `Attached ${files.length} files.`,
+        );
       }
-      setNotice(
-        files.length === 1
-          ? `Attached ${files[0].name}.`
-          : `Attached ${files.length} files.`,
-      );
-    } catch (uploadErr) {
-      setErr((uploadErr as Error).message);
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleFilesSelected(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!files.length) return;
+    await uploadSelectedFiles(files);
   }
 
   async function handleRemoveAttachment(fileId: string) {
@@ -972,6 +1075,61 @@ export function CustomerIntake({
   }
 
   const receipt = draft.status === "submitted" ? draft.receipt : null;
+  const customerTourId = "customer-demo-tour";
+
+  const closeCustomerTour = () => {
+    setTourOpen(false);
+    requestAnimationFrame(() => {
+      tourTriggerRef.current?.focus({ preventScroll: true });
+    });
+  };
+
+  const customerTourSteps: DemoTourStep[] = [
+    {
+      id: "photo",
+      title: "Not sure which part?",
+      body: "Take a photo of the part or its label. HCC can help identify it.",
+      ...(receipt
+        ? {
+            unavailableNote:
+              "You’re viewing a submitted receipt right now. Tap New request anytime to attach a photo, or continue the tour.",
+          }
+        : {
+            targetHint: "Look for Send a part photo above.",
+            action: {
+              kind: "button",
+              label: "Focus Send a part photo",
+              onClick: () => {
+                sendPhotoBtnRef.current?.focus({ preventScroll: true });
+              },
+            },
+          }),
+    },
+    {
+      id: "browse",
+      title: "Know the part number?",
+      body: "Browse parts and search by part number. If it needs a closer look, request a quote.",
+      targetHint:
+        "Use Browse Parts to search the MPI demo list, or choose Request a quote on held and unlisted parts.",
+      action: {
+        kind: "link",
+        label: "Open Browse Parts",
+        href: "/sandbox",
+      },
+    },
+    {
+      id: "demo-order",
+      title: "Try a demo order.",
+      body: "Review the quote, simulate payment, and save your order reference. No card needed.",
+      targetHint:
+        "Starts with the eligible demo sample PT4625-5M-6/18-MPI in Browse Parts.",
+      action: {
+        kind: "link",
+        label: "Open PT4625-5M-6/18-MPI",
+        href: "/sandbox?q=PT4625-5M-6%2F18-MPI",
+      },
+    },
+  ];
 
   return (
     <div className="app">
@@ -982,6 +1140,15 @@ export function CustomerIntake({
         accept="image/png,image/jpeg,image/webp,application/pdf"
         className="sr-only"
         aria-label="Add photo or document"
+        onChange={handleFilesSelected}
+      />
+      <input
+        ref={photoCaptureRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        capture="environment"
+        className="sr-only"
+        aria-label="Take a part photo"
         onChange={handleFilesSelected}
       />
 
@@ -1062,7 +1229,7 @@ export function CustomerIntake({
                 <Button asChild size="sm" variant="outline" className="view-switch">
                   <Link href="/owner">
                     <ArrowLeftRight size={14} />
-                    Owner desk
+                    Owner Desk
                   </Link>
                 </Button>
               ) : (
@@ -1099,6 +1266,102 @@ export function CustomerIntake({
           )}
         </div>
       </header>
+
+      {sandboxActive && (
+        <div className="demo-mode-strip" data-demo-mode-banner="true" role="status">
+          <div className="demo-mode-copy">
+            <span className="demo-mode-pill">Demo mode</span>
+            <span>
+              Local sandbox only — no real charges, live supplier orders, or outbound email.
+            </span>
+          </div>
+          <DemoTourTrigger
+            label="Quick tour"
+            open={tourOpen}
+            controlsId={customerTourId}
+            triggerRef={tourTriggerRef}
+            tourRole="customer"
+            onToggle={() => {
+              if (tourOpen) {
+                closeCustomerTour();
+              } else {
+                setTourStep(0);
+                setTourOpen(true);
+              }
+            }}
+          />
+        </div>
+      )}
+
+      {!receipt && (
+        <div className="part-photo-bar" data-part-photo-bar="true">
+          <Button
+            ref={sendPhotoBtnRef}
+            type="button"
+            size="lg"
+            className="send-part-photo-btn"
+            data-tour-highlighted={sandboxActive && tourOpen && tourStep === 0 ? "true" : undefined}
+            disabled={busy}
+            onClick={openPartPhoto}
+          >
+            <Camera size={18} />
+            Send a part photo
+          </Button>
+          {sandboxActive && (
+            <Button
+              asChild
+              size="lg"
+              variant="outline"
+              className="browse-catalog-bar-btn"
+              data-tour-highlighted={tourOpen && tourStep === 1 ? "true" : undefined}
+            >
+              <Link href="/sandbox">
+                <ShoppingBag size={17} />
+                Browse Parts
+              </Link>
+            </Button>
+          )}
+          {sandboxActive && !publicIntakeOnly && (!user || user.role !== "owner") && (
+            <Button
+              asChild
+              size="lg"
+              variant="outline"
+              className="owner-desk-bar-btn"
+            >
+              <Link href="/owner">
+                <ArrowLeftRight size={16} />
+                Owner Desk
+              </Link>
+            </Button>
+          )}
+          <button
+            type="button"
+            className="part-photo-contact"
+            onClick={() => openFormSection("contact")}
+          >
+            Enter contact details
+          </button>
+          <p className="part-photo-note">
+            The photo uploads with this request when the page can reach
+            Heaters &amp; Controls.
+          </p>
+        </div>
+      )}
+
+      {sandboxActive && tourOpen && (
+        <div className="demo-tour-slot">
+          <DemoTourCard
+            id={customerTourId}
+            roleName="Quick tour"
+            tourRole="customer"
+            open={tourOpen}
+            stepIndex={tourStep}
+            steps={customerTourSteps}
+            onStepChange={setTourStep}
+            onClose={closeCustomerTour}
+          />
+        </div>
+      )}
 
       <main className="shell">
         <div className="workbench-wrap">
@@ -1200,8 +1463,21 @@ export function CustomerIntake({
               </header>
 
               {err && (
-                <div className="demo-error" role="alert">
+                <div
+                  className="demo-error"
+                  role="alert"
+                  data-upload-retry={pendingRetryFiles.length > 0 ? "true" : "false"}
+                >
                   <span>{err}</span>
+                  {pendingRetryFiles.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void uploadSelectedFiles(pendingRetryFiles)}
+                    >
+                      Retry upload
+                    </button>
+                  )}
                   <button type="button" onClick={() => setErr("")}>
                     Dismiss
                   </button>
@@ -1230,9 +1506,11 @@ export function CustomerIntake({
                     isAuthenticatedCustomer={Boolean(
                       user && user.role === "customer" && user.emailVerified,
                     )}
+                    sandboxActive={sandboxActive}
                     onPatchDraft={patchDraft}
                     onRefreshDraft={refreshDraft}
                     onOpenControl={openControl}
+                    onSendPartPhoto={openPartPhoto}
                     onAcceptOcrSuggestion={acceptOcrSuggestion}
                     onDismissOcrSuggestion={dismissOcrSuggestion}
                   />
@@ -1259,6 +1537,11 @@ export function CustomerIntake({
                         current pricing, and follow up at{" "}
                         <strong>{receipt.contactEmail}</strong>.
                       </p>
+                      {sandboxActive && (
+                        <p className="demo-inline-note" data-sandbox-rfq-receipt-note="true">
+                          Demo mode: saved locally in this sandbox only. No live submission or outbound email was sent.
+                        </p>
+                      )}
                     </div>
 
                     <ReceiptAccountOffer
@@ -1381,6 +1664,14 @@ export function CustomerIntake({
                     )}
 
                     <div className="rfq-step-footer">
+                      {sandboxActive && (
+                        <Button asChild variant="outline">
+                          <Link href="/sandbox">
+                            <ShoppingBag size={15} />
+                            Browse Parts
+                          </Link>
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         variant="outline"
@@ -1402,9 +1693,9 @@ export function CustomerIntake({
                         <div className="rfq-manual-banner-head">
                           <h3>What can we help you quote?</h3>
                           <p>
-                            Our quote assistant is temporarily unavailable, so
-                            you can enter your details and attach photos or PDFs
-                            directly below. Your draft is saved automatically.
+                            {sandboxActive
+                              ? "Standing at a machine with an unknown part? Send a photo or enter details below. Looking for a standard MPI part? Open Browse Parts."
+                              : "Our quote assistant is temporarily unavailable, so you can enter your details and attach photos or PDFs directly below. Your draft is saved automatically."}
                           </p>
                         </div>
                       </div>
@@ -2480,8 +2771,9 @@ export function CustomerIntake({
                       <div className="rfq-submit-copy">
                         <Mail size={16} />
                         <span>
-                          Your request will go directly to our quoting desk. No
-                          payment is collected here.
+                          {sandboxActive
+                            ? "Demo mode: your request stays in this local sandbox only. No live submission, payment, or email is sent."
+                            : "Your request will go directly to our quoting desk. No payment is collected here."}
                         </span>
                       </div>
                       <div className="dialog-actions">

@@ -1,5 +1,8 @@
 import "server-only";
+import { isHostedSandboxPreview } from "./sandbox/access";
 import { Problem } from "./store";
+
+const ICDU_BASE_URL = "https://icdu-api.uterpi.com/v1";
 
 export function modelServer() {
   const address = process.env.QUOTE_LLM_BASE_URL?.trim();
@@ -16,8 +19,12 @@ export function modelServer() {
   ) {
     return null;
   }
+  const baseURL = url.href.replace(/\/+$/, "");
+  if (process.env.VERCEL === "1" && process.env.SANDBOX_MODE?.trim() === "1") {
+    if (!isHostedSandboxPreview() || baseURL !== ICDU_BASE_URL) return null;
+  }
   return {
-    baseURL: url.href.replace(/\/+$/, ""),
+    baseURL,
     model,
     // The SDK requires a string even when a private inference server accepts anonymous requests.
     apiKey: process.env.QUOTE_LLM_API_KEY?.trim() || "local-inference",
@@ -27,7 +34,7 @@ export function modelServer() {
 export function modelLabel() {
   const config = modelServer();
   if (!config) return null;
-  if (config.baseURL === "https://icdu-api.uterpi.com/v1")
+  if (config.baseURL === ICDU_BASE_URL)
     return "ICDU · Mac mini (" + config.model + ")";
   const host = new URL(config.baseURL).host;
   if (/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host))

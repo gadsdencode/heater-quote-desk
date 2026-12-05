@@ -1,9 +1,11 @@
 import type { Metadata } from "next";
+import { cookies, headers } from "next/headers";
 import { getOptionalServerAuthUser } from "@/lib/auth";
 import { modelServer } from "@/lib/model-server";
 import { isPublicIntakeOnly, isVerifiedCustomer } from "@/lib/owner-auth";
 import { getCustomerSessionFromServerCookies } from "@/lib/customer-session";
 import { toCustomerSafeDraft } from "@/lib/customer-rfq";
+import { SANDBOX_COOKIE, isSandboxUnlockedSession } from "@/lib/sandbox/access";
 import { chatThreadHasMessages, getCustomerLinkForDraft } from "@/lib/store";
 import { CustomerIntake } from "@/components/customer-intake";
 
@@ -43,6 +45,11 @@ export default async function RequestQuotePage() {
     // Let client fetch recover cleanly if storage is temporarily unavailable.
   }
 
+  const sandboxActive = isSandboxUnlockedSession(
+    (await cookies()).get(SANDBOX_COOKIE)?.value,
+    (await headers()).get("host"),
+  );
+
   return (
     <CustomerIntake
       initialDraft={initialDraft}
@@ -51,6 +58,7 @@ export default async function RequestQuotePage() {
       initialLinkedRequestId={initialLinkedRequestId}
       initialHasEarlierMessages={initialHasEarlierMessages}
       publicIntakeOnly={publicOnly}
+      sandboxActive={sandboxActive}
     />
   );
 }
